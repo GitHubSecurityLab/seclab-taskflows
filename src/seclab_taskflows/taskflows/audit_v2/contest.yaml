@@ -126,8 +126,15 @@ taskflow:
         Try to break this finding. Work through the ways a finding like this
         usually dies: the source is not really attacker-controlled, the path is
         not really reachable, a check really does hold, the flow does not
-        really connect, the impact is not what is claimed. Take the strongest
-        one you can support with code.
+        really connect, the impact is not what is claimed, or the project
+        documents this behaviour as intended. Take the strongest one you can
+        support with code.
+
+        Call `get_security_statements` for the repo {{ result.repo }}. If the
+        project documents this behaviour as by design, or places this input
+        outside what it defends against, cite the statement by its
+        `statement_id`, quote the excerpt exactly, and show from the code that
+        this path is the case the statement describes.
 
         Then record your position with `store_contest_verdict` for finding
         {{ result.finding_id }}, with role `defense`. Put your full argument in
@@ -186,6 +193,21 @@ taskflow:
         by downstream, so derive them from the code you just read rather than
         from what this vulnerability class usually implies.
 
+        Call `get_security_statements` and `get_upstream_context` for the repo
+        {{ result.repo }}, then record what they settle:
+
+        - If you reject the finding because the project documents the behaviour
+          as intended, or confirm it only in a narrower form because of what the
+          documentation says, pass the statement ids in `documented_by_design`
+          and quote the excerpt in your rationale. Do this only when the
+          statement covers this path, not because it covers the general area.
+        - If a listed advisory describes this same bug, pass its `advisory_id`
+          or CVE id in `matches_advisory`. This records the finding as already
+          public. It does not change your position.
+
+        The ledger refuses an id that is not in those lists, and refuses the
+        whole adjudication with it.
+
         Remember what your decision does: `exploitable` confirms the finding
         and sends it to dynamic reproduction, `not_exploitable` rejects it, and
         `uncertain` leaves it a candidate for a human to look at.
@@ -210,6 +232,9 @@ taskflow:
       user_prompt: |
         Get the ledger summary for the repo {{ globals.repo }}, then list the
         confirmed findings with their preconditions and the rejected findings
-        with the reason they were rejected.
+        with the reason they were rejected. Mark every finding whose
+        `already_public` list is not empty with its advisory ids, and every
+        finding whose `documented_by_design` list is not empty with the
+        statement paths. Report only what those fields say.
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger

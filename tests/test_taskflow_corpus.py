@@ -13,6 +13,8 @@ file that does not exist.
 from __future__ import annotations
 
 import glob
+import importlib.util
+import re
 import tempfile
 from pathlib import Path
 
@@ -65,6 +67,25 @@ _FINDING = {
     "default_reachable": "no",
     "proposed_by": "hunt_gpt",
     "demonstrated_effects": ["reachability_only"],
+    "already_public": [
+        {
+            "advisory_id": "GHSA-aaaa-aaaa-0001",
+            "cve_id": "CVE-2026-0001",
+            "url": "https://github.com/advisories/GHSA-aaaa-aaaa-0001",
+            "basis": "adjudicator",
+            "matched_on": "linked by the adjudicator",
+        }
+    ],
+    "documented_by_design": [
+        {
+            "statement_id": 3,
+            "path": "SECURITY.md",
+            "heading": "Threat model",
+            "start_line": 7,
+            "end_line": 9,
+            "excerpt": "Templates are trusted input.",
+        }
+    ],
     "reproduction_results": {
         "audited_commit": {
             "result": "reproduced",
@@ -373,3 +394,27 @@ def test_version_outputs_match_what_the_ledger_records() -> None:
         f"reproduce declares version fields the ledger never records: {sorted(declared - actual)}"
     )
     assert set(_OUTPUTS["versions"]) <= actual
+
+
+def test_audit_v2_shell_steps_run_real_modules() -> None:
+    """A `run:` step is not rendered by the prompt gate, so check what it runs exists.
+
+    These steps are how code, rather than a model, records the survey's
+    security statements and upstream context. A renamed module would fail only
+    at run time, after the fetch.
+    """
+    tools = AvailableTools()
+    seen = 0
+    for dotted in _audit_v2_dotted_paths():
+        for index, step in enumerate(tools.get_taskflow(dotted).taskflow):
+            task = step.task
+            if not task.run:
+                continue
+            where = f"{dotted}[{index}] {task.name or '(unnamed)'}"
+            modules = re.findall(r"python -m ([\w.]+)", task.run)
+            assert modules, f"{where}: shell step runs no python module"
+            for module in modules:
+                assert importlib.util.find_spec(module) is not None, f"{where}: no module {module}"
+            assert "AUDIT_V2_REPO" in task.env, f"{where}: shell step is not told which repo"
+            seen += len(modules)
+    assert seen >= 2

@@ -39,7 +39,27 @@ prompt: |
   4. Address the other side's argument when you have it. A rebuttal that
      ignores the strongest opposing point is not a rebuttal.
 
-  ## Positions
+  ## What the project says, and what is already public
+
+  Two read-only records sit beside the code. Both were written by code during
+  the survey, and both are cited by id:
+
+  - `get_security_statements` returns the project's own statements about its
+    security: excerpts of its security policy, threat model and security
+    documentation, each with a `statement_id`, file path and line range.
+  - `get_upstream_context` returns the advisories already published for the
+    repository and its packages, each with an `advisory_id` and CVE id, and
+    the latest release.
+
+  A statement is evidence about intent, not proof about code. "Templates are
+  trusted input" settles a template-injection finding only if this path really
+  takes its template from where the documentation says templates come from.
+  Quote the excerpt exactly and say why it covers this path.
+
+  An advisory that describes this same bug means the finding is already
+  public, not that it is wrong. Being public does not change whether the code
+  is exploitable; argue that on the merits as usual.
+
 
   Record exactly one of:
 

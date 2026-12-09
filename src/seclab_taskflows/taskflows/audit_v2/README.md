@@ -65,6 +65,10 @@ backend decides what that evidence entitles the finding to:
 - A `reproduced` finding is immune to later adjudication. Once something has
   been demonstrated reachable, no amount of subsequent argument un-demonstrates
   it.
+- `already_public` and `documented_by_design` on a finding are written only by
+  the ledger, from records code made during the survey. The adjudicator can
+  reference a listed advisory or a recorded security statement by id, and an
+  id that is not recorded refuses the adjudication (see below).
 - `merge_duplicate_finding` only folds `candidate` findings, refuses to merge a
   finding into itself or into another duplicate, and refuses to merge across
   repositories.
@@ -199,6 +203,81 @@ Ledgers created before these fields existed are migrated when the server
 opens them: the new columns are added, older attempts read as attempts at the
 audited commit with no recorded effects, and nothing is rewritten.
 
+## Upstream status at audit time
+
+A finding is wasted if the bug is already public, or fixed and released, by
+the time anyone acts on it. So the survey records what was public when the
+audit started, from code rather than from a model.
+
+A shell step, `upstream_context.py`, runs right after the source is fetched
+and queries with the run's GitHub token:
+
+- the repository's own published security advisories;
+- the global advisory database for each package published from the root of
+  the tree, read from `package.json`, `composer.json`, `pyproject.toml`,
+  `setup.cfg`, `setup.py`, `Cargo.toml`, `go.mod`, `pom.xml` and `*.gemspec`;
+- the latest release, with its commit and publish date.
+
+The result is stored in the ledger (`upstream_context`, `upstream_advisory`)
+through a backend method that no tool exposes. Models read it with
+`get_upstream_context`. Withdrawn advisories are skipped, and no advisory's
+severity or score is stored, for the reasons in "There is no severity rating".
+An API failure never stops the survey: the context is recorded as `complete`,
+`partial` or `unavailable` with the reason, so "no advisories" and "could not
+look" stay distinguishable, and the report names an incomplete lookup as a
+limitation.
+
+A finding is recorded as `already_public`, a list of
+`{advisory_id, cve_id, url, basis, matched_on}`, in two ways only:
+
+- `cwe_and_location`: the ledger's own match. A recorded advisory shares a CWE
+  with the confirmed finding, and either names one of the finding's paths (the
+  full path or a suffix of at least two components; a bare file name is not
+  enough) or lists a vulnerable function the finding names. A shared CWE alone
+  is not a match. It runs when a finding is adjudicated, and again for every
+  finding whenever the upstream context is recorded.
+- `adjudicator`: `adjudicate_finding(matches_advisory=[...])` with advisory or
+  CVE ids. Each id must be in the recorded list for the repo; otherwise the
+  whole adjudication is refused. The link does not change the position.
+
+The report lists already-public findings in their own section and never
+presents them as new.
+
+## Documented by design
+
+Many results that are real in the narrow sense are behaviour the project
+documents as intended: a file format that is documented to execute code, or a
+protocol that is documented as being for trusted networks only. Those are not
+reportable, and the contest needs the project's own words to say so.
+
+A shell step, `security_statements.py`, runs during the survey and reads the
+tree itself. It stores excerpts in the survey store with their path, heading
+and line range:
+
+- every section of `SECURITY.*`, `THREAT_MODEL*`, and security documents under
+  `doc/`, `docs/` or `documentation/`;
+- the sections of READMEs and other documentation whose heading is about
+  security, trust, threats or vulnerabilities, with their subsections.
+
+Code fences are skipped, long sections are split on line boundaries, and
+vendored and build directories are ignored. The tree is untrusted input to a
+host-side step, so symlinks are never followed. No tool writes a statement;
+models read them with `get_security_statements` and can only cite one by its
+`statement_id`.
+
+In the contest, the defender is told to cite a statement by id and quote it
+when the behaviour is documented as intended, and to show that this path is
+the case it describes. The adjudicator records
+`adjudicate_finding(documented_by_design=[...])` when it rejects a finding on
+that basis or confirms it in a narrower form. The ledger reads the survey
+store, refuses an id not recorded for the repo, and copies each statement's
+path, heading, line range and text onto the finding, so the report quotes
+the project rather than a model's paraphrase. An `uncertain` position cannot
+rest on documentation.
+
+By-design rejections get their own report section with the excerpts.
+Confirmations narrowed by documentation quote the excerpt in their own entry.
+
 ## Convergence is signal, not noise
 
 Three hunters from three model families run over each component. When two of
@@ -294,11 +373,11 @@ Useful variants:
 
 | Stage | What it does | Ledger effect |
 | --- | --- | --- |
-| `survey` | Fetches the source, decomposes it into components, maps where untrusted data enters each one | populates the v2 survey store |
+| `survey` | Fetches the source, records the project's own security statements and what is already public upstream (both from code), decomposes it into components, maps where untrusted data enters each one | populates the v2 survey store; records upstream context in the ledger |
 | `hunt` | Three model families hunt each component in parallel, then a dedup pass folds convergent findings | creates `candidate`s, some `duplicate` |
-| `contest` | Prosecution, defense, adjudication | `candidate` → `confirmed` or `rejected` |
+| `contest` | Prosecution, defense, adjudication, with the project's security statements and published advisories as citable evidence | `candidate` → `confirmed` or `rejected`; `already_public` and `documented_by_design` recorded |
 | `reproduce` | Resolves the audited commit and latest release, builds and runs the target in a container, drives the path with a control case first, then a benign marker to show the flow reaches the sink; findings that reproduce are then tried against the latest release | `confirmed` → `reproduced`; per-version results and demonstrated effects recorded |
-| `report` | Writes the report, stating demonstrated effects and per-version results only as the ledger records them, then verifies every claim in it against the ledger | read-only |
+| `report` | Writes the report, stating demonstrated effects and per-version results only as the ledger records them, listing already-public and documented-by-design findings separately, then verifies every claim in it against the ledger | read-only |
 
 Each stage is a separate taskflow because each is expensive and each ends at a
 durable checkpoint. Rerunning `contest` does not re-run `hunt`.

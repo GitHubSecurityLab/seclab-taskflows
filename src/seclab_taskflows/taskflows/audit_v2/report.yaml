@@ -46,6 +46,8 @@ taskflow:
             proposed_by: {type: string}
             demonstrated_effects: {type: array, items: {type: string}}
             reproduction_results: {type: object}
+            already_public: {type: array, items: {type: object}}
+            documented_by_design: {type: array, items: {type: object}}
           required: [finding_id, component, title, vuln_class, state]
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger
@@ -94,6 +96,12 @@ taskflow:
         {% for f in outputs.findings %}
         - id {{ f.finding_id }} [{{ f.state }}]
           ({{ f.component }}, {{ f.vuln_class }}): {{ f.title }}
+        {% if f.already_public %}
+          already public: {{ f.already_public | map(attribute='advisory_id') | join(', ') }}
+        {% endif %}
+        {% if f.documented_by_design %}
+          documented by design: statement {{ f.documented_by_design | map(attribute='statement_id') | join(', ') }} in {{ f.documented_by_design | map(attribute='path') | unique | join(', ') }}
+        {% endif %}
         {% if f.reproduction_results is defined and f.state in ('reproduced', 'confirmed') %}
         {% for target, r in f.reproduction_results | dictsort %}
           {{ target }} {{ r.version_ref or '(version not recorded)' }}: {{ r.result }}{{ (' (demonstrated: ' ~ (r.demonstrated_effects | join(', ')) ~ ')') if r.demonstrated_effects else '' }}
@@ -102,19 +110,28 @@ taskflow:
         {% endfor %}
 
         Call `get_finding` for every finding in state `reproduced` or
-        `confirmed` to get its flow, locations, contest verdicts, reproduction
-        attempts and per-version results. Do not write about a finding you
-        have not read.
+        `confirmed`, and for every rejected finding with a non-empty
+        `documented_by_design`, to get its flow, locations, contest verdicts,
+        reproduction attempts, per-version results and references. Call
+        `get_upstream_context` once for the repo. Do not write about a finding
+        you have not read.
+
+        A finding whose `already_public` list is not empty is already covered
+        by a published advisory. It belongs in "Already public" and nowhere
+        else, and it is never presented as new: not in the summary's count of
+        new findings, and not in the reproduced or confirmed sections.
 
         Structure the report as Markdown:
 
         ## Summary
-        What was audited, how many findings reached each state, and the
-        headline result in two or three sentences.
+        What was audited, how many findings reached each state, how many of
+        the reproduced and confirmed ones are new and how many are already
+        public, and the headline result in two or three sentences.
 
         ## Reproduced findings
-        The strongest results: findings that were argued, confirmed, and then
-        actually triggered in a container. For each one give the title,
+        The strongest new results: findings that were argued, confirmed, and
+        then actually triggered in a container, and that no recorded advisory
+        already covers. For each one give the title,
         component, the source-to-sink path with its locations, the CWE ids,
         and the exact reproduction: the commands from `harness` and the
         observed output from `observed`. State the preconditions exactly as
@@ -133,22 +150,44 @@ taskflow:
           `version_ref`. For a version that was not reproduced, give its
           `notes`, so the reader can tell a fixed release from one nobody
           tried.
+        - Documented design: if `documented_by_design` is not empty, the
+          finding was confirmed in a form narrowed by the project's own
+          documentation. Quote each excerpt with its path and line range and
+          say how it narrows the finding.
 
         ## Confirmed but not reproduced
-        Findings that survived adversarial review but were not triggered. For
+        New findings that survived adversarial review but were not triggered,
+        with any documented narrowing quoted as above. For
         each one, say what the adjudicator concluded and exactly why
         reproduction did not succeed: whether the attempt showed the finding
         does not hold, or whether it was inconclusive because the target could
         not be built, started or reached. These are different results and the
         reader needs to be able to tell them apart.
 
+        ## Already public
+        Reproduced or confirmed findings that a published advisory already
+        covers. For each one give the title, component and state, then every
+        entry in `already_public`: the advisory id, CVE id and URL, and its
+        `basis` (`cwe_and_location` means the ledger matched it on a shared CWE
+        and a named path or function, `adjudicator` means the adjudicator
+        linked it). Then say whether the latest release still reproduces it,
+        from `reproduction_results`. Never describe these as new findings.
+
+        ## Documented by design
+        Rejected findings that the project documents as intended behaviour.
+        For each one give the title and component, quote every excerpt in
+        `documented_by_design` exactly, with its path and line range, and give
+        the adjudicator's reasoning from `disposition_reason`. These are a
+        record of behaviour the project already accepts, not vulnerabilities.
+
         ## Unresolved candidates
         Findings the adjudicator marked `uncertain`, with what would be needed
         to settle them. These need a human.
 
         ## Rejected findings
-        A short table: title, component, and the one-line reason each was
-        rejected. This is the audit trail for what was looked at and dismissed.
+        A short table of the other rejected findings: title, component, and
+        the one-line reason each was rejected. This is the audit trail for
+        what was looked at and dismissed.
 
         ## Method and limitations
         How the audit worked: components mapped, hunted by several model
@@ -157,7 +196,9 @@ taskflow:
         findings then run in a sandboxed container against the audited commit
         and, where it differs, the latest release. Then the limitations that
         actually apply to this run: components not covered, reproductions that
-        could not be attempted, and the fact that a rejected finding is a model
+        could not be attempted, an upstream context whose `status` is not
+        `complete` (give its `reason`, since it means public advisories may
+        have been missed), and the fact that a rejected finding is a model
         judgement rather than a proof of safety.
 
         Write for an engineer who has to act on this. Be precise about
@@ -213,6 +254,13 @@ taskflow:
            demonstrated.
         6. The result, commit or tag, and notes the draft gives for the
            audited commit and the latest release match `reproduction_results`.
+        7. Every finding with a non-empty `already_public` appears only under
+           "Already public", with the advisory ids and URLs the ledger records,
+           and the draft never calls it new or counts it as new.
+        8. Every quoted security statement matches an excerpt in the finding's
+           `documented_by_design` word for word, with the same path and line
+           range, and every rejected finding with a non-empty
+           `documented_by_design` appears under "Documented by design".
 
         Then output the final report: the draft with every discrepancy
         corrected, so that it says exactly what the ledger supports and no
