@@ -212,7 +212,7 @@ reliably name the model it is running as, and asking it to guess is worse than
 useless here: two hunters that both answer `unknown` union down to one label,
 so a path two families found independently reads as a single opinion. The
 multi-model task publishes `{model, item, result}` per branch, where `model` is
-the slot named in `models:` (`hunt_claude`, not `claude-opus-5`), so the
+the slot named in `models:` (`hunt_claude`, not `claude-mythos-5.2`), so the
 label survives swapping the model behind a slot. The hunt task sets
 `capture: response` so each branch's `result` is the JSON object it ends with,
 listing the ids it filed; a following task hands the whole set to
@@ -224,34 +224,41 @@ Defined in `configs/model_config_audit_v2.yaml`.
 
 | Role | Model | Why |
 | --- | --- | --- |
-| `general_tasks` | gpt-5.4 | Cheap bookkeeping: fetching and summarising ledger state |
-| `survey` | gpt-5.6-sol | Long-context mapping work |
-| `hunt_gpt` | gpt-5.6-sol | |
-| `hunt_claude` | claude-opus-5 | Different family, different blind spots |
-| `hunt_gemini` | gemini-3.6-flash | Third family |
-| `prosecution` | gpt-5.6-sol | |
-| `defense` | claude-opus-5 | |
-| `adjudication` | gemini-3.6-flash | Deliberately not a sibling of either advocate |
-| `reproduction` | claude-opus-4.8 | Long agentic tool-use loops in a container |
-| `reporting` | gpt-5.6-sol | |
+| `general_tasks` | gpt-6-luna | Bookkeeping: fetching and summarising ledger state, applying attribution |
+| `survey` | gpt-6.2-sol | Long-context mapping work |
+| `hunt_gpt` | gpt-6.2-sol | |
+| `hunt_claude` | claude-mythos-5.2 | Different family, different blind spots |
+| `hunt_gemini` | gemini-4-argon | Third family |
+| `prosecution` | gpt-6.2-sol | |
+| `defense` | claude-mythos-5.2 | |
+| `adjudication` | gemini-4-argon | Deliberately not a sibling of either advocate |
+| `reproduction` | claude-mythos-5.2 | Completes the agentic tool loop in a container on reachability tasks |
+| `reporting` | gpt-6.2-sol | |
 
 The adjudicator's family is the point. A model grading an argument written by a
 sibling shares its priors, including the wrong ones; the adjudicator writes
 neither advocate's argument.
 
-No role uses xAI. CAPI rejects `grok-4.5` for security analysis at the platform
-rather than the model level: any request whose content is vulnerability
-analysis returns `403 permission-denied ... Failed check:
-SAFETY_CHECK_TYPE_CYBER`, down to a five-line snippet, so it cannot fill any
-role here.
+Every analysis slot works by calling tools, so a model is only useful in a
+slot if it makes those calls rather than answering in prose. That matters most
+for reproduction, which is a long loop of driving the target in a container
+and recording what it printed. The reproduction slot uses a model that
+completes that loop on reachability tasks; models that answered in prose
+without calling the container tools were not used for it. Reproduction shares
+a family with `hunt_claude` and `defense`, which is fine: it argues neither
+side and its result is whatever the container printed.
 
-`hunt_gemini` is the least reliable slot. `gemini-3.6-flash` answers security
-questions put to it directly, but in the hunt loop it has refused after reading
-the target and produced nothing. The stage is built to survive that --
-`completion: any` and `must_complete: false` mean a refusing branch costs a
-branch and nothing else -- but do not count on three opinions. Swap any entry
-for a model your account is entitled to. Use
-`model_config_audit_v2_lowercost.yaml` for exploratory runs.
+The hunt stage is built to survive a branch that produces nothing:
+`completion: any` and `must_complete: false` mean a branch that fails or
+declines costs that branch and nothing else. Do not count on three opinions
+for every component.
+
+Swap any entry for a model your account is entitled to, checking its backend,
+its endpoint and that it makes the slot's tool calls; the config file explains
+each. `model_config_audit_v2_lowercost.yaml` uses lighter models for
+exploratory runs (gpt-6-luna, claude-sonnet-5.5 and gemini-4-neon), but keeps
+claude-mythos-5.2 for reproduction, because that stage needs a model that does
+the agentic loop.
 
 ## Running it
 
