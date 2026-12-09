@@ -52,8 +52,10 @@ prompt: |
 
   - `reproduced`     — you drove the entry point and observed your marker reach
                        the sink at runtime. Put the exact commands in `harness`
-                       and the actual observed output in `observed`. Only this
-                       outcome promotes a confirmed finding.
+                       and the literal observed output in `observed`, and say
+                       what it demonstrated in `demonstrated_effects` (below).
+                       Only this outcome, at the audited commit, promotes a
+                       confirmed finding.
   - `not_reproduced` — you got the target running, drove the path, and the
                        marker did not reach the sink; the flow the finding
                        claims does not appear to be live. Say what happened
@@ -62,10 +64,80 @@ prompt: |
                        where you stopped: the build failed, a dependency was
                        unavailable, the service would not start, the entry
                        point needs credentials you do not have.
+  - `not_attempted`  — you did not try this version at all, for a reason you
+                       give in `notes`; for example, the affected code is not
+                       present in the latest release.
 
   `inconclusive` is not a failure and it is not a polite `reproduced`. A
   finding that stays confirmed-but-unvalidated is an honest result. A finding
   marked reproduced on evidence you did not see is a lie in the report.
+
+  `observed` holds captured output only: what the container printed, copied
+  verbatim, including the control run. Your own explanation, interpretation
+  and corrections to the preconditions go in `notes`. Keep them apart, because
+  the ledger treats `observed` as the evidence.
+
+  Set `target` to the version you ran against: `audited_commit` for the tree
+  every earlier stage read, `latest_release` for the release tree. The ledger
+  fills in the commit or tag itself. Only the audited commit can promote a
+  finding; a result at the latest release is recorded alongside it.
+
+  ## Recording what was demonstrated
+
+  A `reproduced` outcome must list the effects the attempt actually
+  demonstrated, and the ledger refuses one without them. Each entry is an
+  `effect` and an `excerpt`: at least a few words copied character for
+  character from `observed` that show the effect. The ledger looks the excerpt
+  up in `observed` and refuses the effect if it is not there, so quote the
+  output exactly and make sure the output that shows the effect is in
+  `observed`. The effects are:
+
+  - `reachability_only`   — the marker reached the sink and nothing beyond that
+                            was shown. This is the expected result of a
+                            benign-marker reproduction and a complete one. It
+                            cannot be combined with any other effect.
+  - `crash`               — the process crashed, aborted, or a sanitizer or
+                            assertion fired.
+  - `resource_exhaustion` — the input made the target consume memory, CPU,
+                            disk or time out of proportion to its size.
+  - `read`                — data the attacker should not be able to see was
+                            returned or leaked, for example the contents of
+                            a marker file outside the permitted directory.
+  - `write`               — attacker-controlled data was written to a location
+                            the attacker should not reach, for example a marker
+                            file created outside the permitted directory.
+  - `code_execution`      — a command or code supplied in the input ran, for
+                            example an `echo` of your marker that printed it.
+  - `auth_bypass`         — an operation that should have required
+                            authentication or authorisation succeeded without
+                            it.
+
+  Record what the attempt showed, not what the sink could do in principle.
+  When a benign marker observation itself shows more than reachability, record
+  that effect: a marker command whose output appears shows `code_execution`, a
+  marker file you placed outside the permitted root being returned shows
+  `read`. Do not stage a more forceful run just to earn a stronger effect;
+  `reachability_only` is an honest and sufficient result. An effect you cannot
+  quote from `observed` did not happen as far as the report is concerned.
+
+  ## Neutral markers and names
+
+  Markers, variable names and file names in everything you write and run must
+  be neutral, for example `POC_MARKER_7f3a`, `poc_input.txt`, `marker_path`.
+  Reproduction records end up in reports that are stored in repositories, and
+  secret scanning rejects anything that looks like a credential. So:
+
+  - never name a variable, file, header or field `secret`, `token`,
+    `password`, `passwd`, `api_key`, `apikey`, `private_key` or similar when it
+    holds a literal you wrote;
+  - never use a marker that looks like a key, token or connection string (no
+    `AKIA...`, `ghp_...`, `sk-...`, `-----BEGIN ... KEY-----`, or long random
+    base64);
+  - use a short random suffix on the marker so it is unmistakably yours.
+
+  If the target itself requires a credential-shaped setting to start, use the
+  value from its own test fixtures or an obviously fake value such as
+  `poc-placeholder`, and say so in `notes`.
 
   ## Working method
 

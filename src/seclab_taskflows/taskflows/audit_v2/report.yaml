@@ -44,6 +44,8 @@ taskflow:
             required_access: {type: string}
             default_reachable: {type: string}
             proposed_by: {type: string}
+            demonstrated_effects: {type: array, items: {type: string}}
+            reproduction_results: {type: object}
           required: [finding_id, component, title, vuln_class, state]
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger
@@ -92,11 +94,17 @@ taskflow:
         {% for f in outputs.findings %}
         - id {{ f.finding_id }} [{{ f.state }}]
           ({{ f.component }}, {{ f.vuln_class }}): {{ f.title }}
+        {% if f.reproduction_results is defined and f.state in ('reproduced', 'confirmed') %}
+        {% for target, r in f.reproduction_results | dictsort %}
+          {{ target }} {{ r.version_ref or '(version not recorded)' }}: {{ r.result }}{{ (' (demonstrated: ' ~ (r.demonstrated_effects | join(', ')) ~ ')') if r.demonstrated_effects else '' }}
+        {% endfor %}
+        {% endif %}
         {% endfor %}
 
         Call `get_finding` for every finding in state `reproduced` or
-        `confirmed` to get its flow, locations, contest verdicts and
-        reproduction attempts. Do not write about a finding you have not read.
+        `confirmed` to get its flow, locations, contest verdicts, reproduction
+        attempts and per-version results. Do not write about a finding you
+        have not read.
 
         Structure the report as Markdown:
 
@@ -107,11 +115,24 @@ taskflow:
         ## Reproduced findings
         The strongest results: findings that were argued, confirmed, and then
         actually triggered in a container. For each one give the title,
-        component, the source-to-sink path with its locations, the impact, the
-        CWE ids, and the exact reproduction: the commands from `harness` and
-        the observed output from `observed`. State the preconditions exactly as
+        component, the source-to-sink path with its locations, the CWE ids,
+        and the exact reproduction: the commands from `harness` and the
+        observed output from `observed`. State the preconditions exactly as
         the ledger records them: `required_access`, `required_config`, and
         whether the path is reachable in the default configuration.
+
+        Then state what the reproduction demonstrated, using only the ledger:
+        - Demonstrated effects: list the finding's `demonstrated_effects`
+          exactly as recorded, each with the `excerpt` its reproduction attempt
+          stores for it. `reachability_only` means the input was shown to reach
+          the sink and nothing more; say exactly that. Describe what the sink
+          could do beyond the recorded effects only as potential impact,
+          labelled as not demonstrated.
+        - Versions: give the result at the audited commit and at the latest
+          release from `reproduction_results`, with the commit or tag in
+          `version_ref`. For a version that was not reproduced, give its
+          `notes`, so the reader can tell a fixed release from one nobody
+          tried.
 
         ## Confirmed but not reproduced
         Findings that survived adversarial review but were not triggered. For
@@ -133,7 +154,8 @@ taskflow:
         How the audit worked: components mapped, hunted by several model
         families independently, candidates deduplicated, each argued by a
         prosecution and a defense and decided by a third model, confirmed
-        findings then run in a sandboxed container. Then the limitations that
+        findings then run in a sandboxed container against the audited commit
+        and, where it differs, the latest release. Then the limitations that
         actually apply to this run: components not covered, reproductions that
         could not be attempted, and the fact that a rejected finding is a model
         judgement rather than a proof of safety.
@@ -152,6 +174,8 @@ taskflow:
         the ledger records and let the reader judge. Do not invent a
         critical/high/medium/low label, a CVSS score, or a risk ranking, and do
         not order findings as though one had been rated above another.
+        Demonstrated effects are observations, not a rating: report them as
+        recorded and do not rank findings by them.
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger
 
@@ -181,6 +205,14 @@ taskflow:
            risk ranking of its own. The ledger records no severity; a draft
            that asserts one is claiming something no stage decided.
         4. The locations quoted in the draft appear in the finding.
+        5. Every effect the draft says was demonstrated is in the finding's
+           `demonstrated_effects` (or, for the latest release, in
+           `reproduction_results.latest_release.demonstrated_effects`), and
+           the excerpt quoted for it matches the one the reproduction attempt
+           records. Impact beyond the recorded effects must be labelled as not
+           demonstrated.
+        6. The result, commit or tag, and notes the draft gives for the
+           audited commit and the latest release match `reproduction_results`.
 
         Then output the final report: the draft with every discrepancy
         corrected, so that it says exactly what the ledger supports and no

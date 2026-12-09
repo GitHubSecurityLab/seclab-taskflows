@@ -42,7 +42,8 @@ The important design decision is that a finding's state is derived by the
             [rejected]   [confirmed]
                               |
                   store_reproduction_attempt
-                     (outcome: reproduced)
+         (target: audited_commit, outcome: reproduced,
+            with at least one demonstrated effect)
                               |
                               v
                         [reproduced]
@@ -57,7 +58,10 @@ backend decides what that evidence entitles the finding to:
   answer for both, so this never blocks an honest adjudicator; it only stops
   one from skipping the question and leaving a finding nobody can scope.
 - `store_reproduction_attempt` only promotes a finding that is already
-  `confirmed`, and only when it observed the flow reach the sink at runtime.
+  `confirmed`, only when it observed the flow reach the sink at runtime, and
+  only for an attempt against the audited commit. A `reproduced` outcome must
+  say what it demonstrated, with evidence quoted from the captured output (see
+  below).
 - A `reproduced` finding is immune to later adjudication. Once something has
   been demonstrated reachable, no amount of subsequent argument un-demonstrates
   it.
@@ -96,6 +100,104 @@ This is deliberate, and it is worth not undoing:
 So `default_reachable` is the bit that does the work a severity label was
 pretending to do, and `required_config` is what stops a finding that needs
 three opt-in settings from being reported as though it shipped enabled.
+
+The demonstrated effects described next are not a rating either. They record
+what a reproduction showed, which is a fact about one run, not a judgement of
+how much it matters.
+
+## What a reproduction demonstrated
+
+A reproduced finding carries a machine-recorded account of what was actually
+shown, so a reader can weigh the result without trusting a model's summary of
+it. `store_reproduction_attempt` takes `demonstrated_effects`, a list of
+`{effect, excerpt}` entries, from a closed vocabulary:
+
+| Effect | Meaning |
+| --- | --- |
+| `reachability_only` | The marker reached the sink and nothing more was shown. Cannot be combined with another effect. |
+| `crash` | The process crashed, aborted, or a sanitizer or assertion fired. |
+| `resource_exhaustion` | Memory, CPU, disk or time consumed out of proportion to the input. |
+| `read` | Data the attacker should not see was returned or leaked. |
+| `write` | Attacker-controlled data was written somewhere the attacker should not reach. |
+| `code_execution` | A command or code supplied in the input ran. |
+| `auth_bypass` | An operation that should have required authentication or authorisation succeeded without it. |
+
+The rules the ledger enforces:
+
+- A `reproduced` outcome needs at least one effect; any other outcome may not
+  have any.
+- Each effect needs an `excerpt` of at least eight characters that occurs
+  verbatim in the attempt's `observed` output. The ledger stores the span it
+  occupies there (`excerpt_start`, `excerpt_end`) rather than the text, and
+  reads the excerpt back out of `observed`, so an effect can only ever point
+  at output that was captured. An excerpt that is not in `observed`, or an
+  effect outside the vocabulary, is refused and nothing is recorded.
+- `observed` is for literal container output only. The model's own
+  explanation goes in `notes`.
+
+The reproduction rules keep the reachability framing: a benign marker is
+still the method, and the engineer is told not to stage a more forceful run to
+earn a stronger effect. When the benign observation itself shows more (an
+`echo` of the marker printed by an injected command, a marker file outside the
+permitted root returned to the caller), that effect is recorded.
+
+Markers, variable names and file names in reproduction code must be neutral,
+such as `POC_MARKER_7f3a`, and never credential-shaped. Reproduction records
+end up in reports stored in repositories, where secret scanning rejects
+anything that looks like a key, token or password.
+
+## Two versions: the audited commit and the latest release
+
+The audited commit answers whether the bug is real. Whether the code people
+actually run is affected is a different question, so reproduction also runs
+against the target's latest release when it differs.
+
+- `prepare_latest_release` (toolbox `audit_v2_target_versions`) runs on the
+  host before reproduction. It reads which commit the source fetch downloaded,
+  resolves the latest published release and its commit, and, when they differ,
+  fetches the release source into `repo_latest_release` next to the audited
+  tree. It records the result in the ledger as the repo's target versions:
+  `audited_commit`, `latest_release_tag`, `latest_release_commit` and
+  `latest_release_status` (`prepared`, `same_as_audited`, `no_release` or
+  `unavailable`, with a `reason`). It never fails the stage: an API or fetch
+  error is recorded as `unavailable`.
+- Every attempt names its `target`, `audited_commit` or `latest_release`, and
+  the ledger fills in `version_ref` (the commit or tag) from the recorded
+  target versions. A model cannot supply it. An attempt other than
+  `not_attempted` at the latest release is refused unless a release tree was
+  prepared.
+- Findings that reproduce at the audited commit are then run against the
+  release in a fresh container whose workspace is the release tree.
+- `not_attempted` is an outcome in its own right and requires the reason in
+  `notes`.
+
+`get_finding` and `get_findings` return the derived result per version as
+`reproduction_results`:
+
+```json
+{
+  "audited_commit": {"result": "reproduced", "version_ref": "a1b2c3d",
+                     "demonstrated_effects": ["read"], "attempt_ids": [4], "notes": ""},
+  "latest_release": {"result": "not_reproduced", "version_ref": "v2.4.0",
+                     "demonstrated_effects": [], "attempt_ids": [5],
+                     "notes": "the release normalises the path before opening it"}
+}
+```
+
+A reproduction at a version is not undone by a later failed attempt there.
+Absent a reproduction, the most recent attempt stands. A version with no
+attempt reads as `not_attempted` with a reason derived from the target
+versions, for example "the target has no published release". When the latest
+release is the audited commit, the audited result is carried over to it.
+
+The finding's own `demonstrated_effects` are those shown at the audited
+commit, which is what backs the `reproduced` state. Each entry in
+`reproduction_attempts` carries its `target`, `version_ref`, `observed`,
+`notes` and `demonstrated_effects` with their excerpts.
+
+Ledgers created before these fields existed are migrated when the server
+opens them: the new columns are added, older attempts read as attempts at the
+audited commit with no recorded effects, and nothing is rewritten.
 
 ## Convergence is signal, not noise
 
@@ -188,8 +290,8 @@ Useful variants:
 | `survey` | Fetches the source, decomposes it into components, maps where untrusted data enters each one | populates the v2 survey store |
 | `hunt` | Three model families hunt each component in parallel, then a dedup pass folds convergent findings | creates `candidate`s, some `duplicate` |
 | `contest` | Prosecution, defense, adjudication | `candidate` → `confirmed` or `rejected` |
-| `reproduce` | Builds and runs the target in a container, drives the path with a control case first, then a benign marker to show the flow reaches the sink | `confirmed` → `reproduced` |
-| `report` | Writes the report, then verifies every claim in it against the ledger | read-only |
+| `reproduce` | Resolves the audited commit and latest release, builds and runs the target in a container, drives the path with a control case first, then a benign marker to show the flow reaches the sink; findings that reproduce are then tried against the latest release | `confirmed` → `reproduced`; per-version results and demonstrated effects recorded |
+| `report` | Writes the report, stating demonstrated effects and per-version results only as the ledger records them, then verifies every claim in it against the ledger | read-only |
 
 Each stage is a separate taskflow because each is expensive and each ends at a
 durable checkpoint. Rerunning `contest` does not re-run `hunt`.
@@ -206,7 +308,9 @@ executed. It runs with `--network none` by default; loopback still works, so a
 server started inside the container is reachable at 127.0.0.1 from the same
 container. If a target genuinely cannot be built without fetching its
 dependencies, the reproduction engineer is instructed to say so rather than
-guess, and the operator can rerun with `CONTAINER_NETWORK=bridge`.
+guess, and the operator can rerun with `CONTAINER_NETWORK=bridge`. The latest
+release tree is fetched on the host by `prepare_latest_release` for the same
+reason, so the container never needs egress to reach it.
 
 Reproduction runs one finding at a time. All branches of a task share a single
 container process, so concurrent reproductions would fight over ports, files

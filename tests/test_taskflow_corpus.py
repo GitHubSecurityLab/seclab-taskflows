@@ -64,13 +64,37 @@ _FINDING = {
     "required_access": "unauthenticated",
     "default_reachable": "no",
     "proposed_by": "hunt_gpt",
+    "demonstrated_effects": ["reachability_only"],
+    "reproduction_results": {
+        "audited_commit": {
+            "result": "reproduced",
+            "version_ref": "a1b2c3d",
+            "demonstrated_effects": ["reachability_only"],
+            "attempt_ids": [1],
+            "notes": "",
+        },
+        "latest_release": {
+            "result": "not_reproduced",
+            "version_ref": "v2.4.0",
+            "demonstrated_effects": [],
+            "attempt_ids": [2],
+            "notes": "the release normalises the name first",
+        },
+    },
 }
 _OUTPUTS = {
     "components": [_COMPONENT],
     "candidates": [_FINDING],
     "raw_candidates": [_FINDING],
     "confirmed": [_FINDING],
+    "reproduced": [_FINDING],
     "findings": [_FINDING],
+    "versions": {
+        "audited_commit": "a1b2c3d",
+        "latest_release_tag": "v2.4.0",
+        "latest_release_status": "prepared",
+        "reason": "",
+    },
     "draft": "# draft report",
     # A multi-model task aggregates one record per branch, shaped
     # {model, item, result}. Attribution reads the model label from here rather
@@ -235,7 +259,7 @@ def _declared_output_properties(tools: AvailableTools, dotted: str, task_id: str
     for step in taskflow.taskflow:
         if step.task.id == task_id:
             schema = step.task.outputs or {}
-            return set((schema.get("items") or {}).get("properties", {}))
+            return set((schema.get("items") or schema).get("properties", {}))
     msg = f"{dotted} has no task with id {task_id!r}"
     raise AssertionError(msg)
 
@@ -321,6 +345,7 @@ def test_finding_outputs_match_what_the_ledger_returns() -> None:
     for dotted, task_id in (
         ("seclab_taskflows.taskflows.audit_v2.contest", "candidates"),
         ("seclab_taskflows.taskflows.audit_v2.reproduce", "confirmed"),
+        ("seclab_taskflows.taskflows.audit_v2.reproduce", "reproduced"),
         ("seclab_taskflows.taskflows.audit_v2.report", "findings"),
     ):
         declared = _declared_output_properties(tools, dotted, task_id)
@@ -328,3 +353,23 @@ def test_finding_outputs_match_what_the_ledger_returns() -> None:
             f"{dotted} declares finding fields the ledger never returns: "
             f"{sorted(declared - actual)}"
         )
+
+
+def test_version_outputs_match_what_the_ledger_records() -> None:
+    """The reproduce stage reads the release status by name, so the contract is asserted."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        ledger = FindingLedgerBackend(tmp_dir)
+        try:
+            actual = set(
+                ledger.record_target_versions("acme/widget", "a1b2c3d", "v1", "f00d", "prepared")
+            )
+        finally:
+            ledger.dispose()
+
+    declared = _declared_output_properties(
+        AvailableTools(), "seclab_taskflows.taskflows.audit_v2.reproduce", "versions"
+    )
+    assert declared <= actual, (
+        f"reproduce declares version fields the ledger never records: {sorted(declared - actual)}"
+    )
+    assert set(_OUTPUTS["versions"]) <= actual
