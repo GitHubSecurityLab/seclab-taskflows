@@ -71,7 +71,7 @@ def env(tmp_path, monkeypatch):
 async def test_a_newer_release_is_fetched_and_recorded(env, monkeypatch):
     data_dir, ledger = env
     client, _ = _github()
-    monkeypatch.setattr(tv, "_github_client", client)
+    monkeypatch.setattr(tv, "github_client", client)
 
     record = await tv.prepare("Acme", "Widget", data_dir)
 
@@ -88,7 +88,7 @@ async def test_a_newer_release_is_fetched_and_recorded(env, monkeypatch):
 async def test_a_release_at_the_audited_commit_is_not_fetched(env, monkeypatch):
     data_dir, _ = env
     client, requested = _github(release_sha=AUDITED + "0" * 33)
-    monkeypatch.setattr(tv, "_github_client", client)
+    monkeypatch.setattr(tv, "github_client", client)
 
     record = await tv.prepare("acme", "widget", data_dir)
 
@@ -109,7 +109,7 @@ async def test_no_release_and_api_failures_are_recorded_not_raised(
     stale = data_dir / "repo_latest_release"
     stale.mkdir()
     client, _ = _github(latest_status=latest_status)
-    monkeypatch.setattr(tv, "_github_client", client)
+    monkeypatch.setattr(tv, "github_client", client)
 
     record = await tv.prepare("acme", "widget", data_dir)
 
@@ -122,7 +122,7 @@ async def test_no_release_and_api_failures_are_recorded_not_raised(
 async def test_a_release_archive_escaping_its_directory_is_refused(env, monkeypatch):
     data_dir, _ = env
     client, _ = _github(zipball=_zipball({"acme-widget-9f8e7d6/../../escaped.txt": "x"}))
-    monkeypatch.setattr(tv, "_github_client", client)
+    monkeypatch.setattr(tv, "github_client", client)
 
     record = await tv.prepare("acme", "widget", data_dir)
 

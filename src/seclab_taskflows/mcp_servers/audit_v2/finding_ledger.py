@@ -55,12 +55,15 @@ from .finding_ledger_models import (
     STATE_REPRODUCED,
     TARGET_AUDITED_COMMIT,
     TARGET_LATEST_RELEASE,
+    UPSTREAM_STATUSES,
     Base,
     ContestVerdict,
     Finding,
     ReproductionAttempt,
     ReproductionEffect,
     TargetVersion,
+    UpstreamAdvisory,
+    UpstreamContext,
 )
 from ..utils import normalizes_repo, process_repo
 from .schema_init import open_state_engine
@@ -86,7 +89,7 @@ def _merge_labels(*label_groups) -> str:
     return ", ".join(seen)
 
 
-def _normalize_cwe(values) -> list[str]:
+def _normalize_cwe(values, limit: int | None = 3) -> list[str]:
     """Normalize CWE identifiers to canonical ``CWE-nnn`` form, most specific first.
 
     Models write CWE references every way you can imagine: ``79``, ``cwe 79``,
@@ -94,9 +97,10 @@ def _normalize_cwe(values) -> list[str]:
     numeric id, so anything that carries one is accepted and anything that
     does not is dropped rather than stored as noise.
 
-    The list is capped at three, because that is what the report schema this
-    feeds accepts. Callers are asked for the most specific id first, so the
-    ones dropped here are the vaguest ones.
+    A finding's list is capped at three, because that is what the report
+    schema this feeds accepts. Callers are asked for the most specific id
+    first, so the ones dropped here are the vaguest ones. Advisory CWEs are
+    recorded as listed, with ``limit=None``.
     """
     if isinstance(values, str):
         values = re.split(r"[,;]", values)
@@ -108,7 +112,7 @@ def _normalize_cwe(values) -> list[str]:
         label = f"CWE-{int(match.group(1))}"
         if label not in normalized:
             normalized.append(label)
-    return normalized[:3]
+    return normalized[:limit]
 
 
 def finding_to_dict(f):
@@ -187,6 +191,45 @@ def target_version_to_dict(v):
         "latest_release_commit": v.latest_release_commit,
         "latest_release_status": v.latest_release_status,
         "reason": v.reason,
+    }
+
+
+def _json_list(value) -> list:
+    try:
+        loaded = json.loads(value or "[]")
+    except (json.JSONDecodeError, ValueError):
+        return []
+    return loaded if isinstance(loaded, list) else []
+
+
+def advisory_to_dict(a):
+    return {
+        "advisory_id": a.advisory_id,
+        "cve_id": a.cve_id,
+        "sources": _json_list(a.sources),
+        "url": a.url,
+        "summary": a.summary,
+        "description": a.description,
+        "cwes": _json_list(a.cwes),
+        "packages": _json_list(a.packages),
+        "vulnerable_functions": _json_list(a.vulnerable_functions),
+        "published_at": a.published_at,
+    }
+
+
+def upstream_context_to_dict(c, advisories):
+    return {
+        "repo": c.repo,
+        "status": c.status,
+        "reason": c.reason,
+        "packages": _json_list(c.packages),
+        "latest_release": {
+            "tag": c.latest_release_tag,
+            "commit": c.latest_release_commit,
+            "published_at": c.latest_release_published_at,
+        },
+        "fetched_at": c.fetched_at.isoformat() if c.fetched_at else "",
+        "advisories": [advisory_to_dict(a) for a in advisories],
     }
 
 
@@ -391,6 +434,8 @@ class FindingLedgerBackend:
                 ReproductionAttempt.__table__,
                 ReproductionEffect.__table__,
                 TargetVersion.__table__,
+                UpstreamContext.__table__,
+                UpstreamAdvisory.__table__,
             ],
             # Columns added after the first release of the ledger. Attempts
             # recorded before per-version reproduction all ran against the
@@ -814,6 +859,65 @@ class FindingLedgerBackend:
             return target_version_to_dict(versions)
 
     @normalizes_repo
+    def record_upstream_context(
+        self, repo, status, reason, packages, latest_release, advisories
+    ):
+        """Replace what is known to be public upstream. Not exposed as a ledger tool.
+
+        Written by the code that queried the advisory APIs, so a finding can
+        only be linked to an advisory that the pipeline actually found listed.
+        ``latest_release`` is ``{"tag", "commit", "published_at"}`` or None.
+        Each advisory is a dict shaped like ``advisory_to_dict``.
+        """
+        status = _require(status, UPSTREAM_STATUSES, "status")
+        latest_release = latest_release or {}
+        with Session(self.engine) as session:
+            session.query(UpstreamAdvisory).filter_by(repo=repo).delete()
+            context = session.get(UpstreamContext, repo) or UpstreamContext(repo=repo)
+            context.status = status
+            context.reason = reason or ""
+            context.packages = json.dumps(list(packages or []))
+            context.latest_release_tag = latest_release.get("tag") or ""
+            context.latest_release_commit = latest_release.get("commit") or ""
+            context.latest_release_published_at = latest_release.get("published_at") or ""
+            context.fetched_at = datetime.now(timezone.utc)
+            session.add(context)
+            for advisory in advisories or []:
+                session.add(
+                    UpstreamAdvisory(
+                        repo=repo,
+                        advisory_id=advisory["advisory_id"],
+                        cve_id=advisory.get("cve_id") or "",
+                        sources=json.dumps(list(advisory.get("sources") or [])),
+                        url=advisory.get("url") or "",
+                        summary=advisory.get("summary") or "",
+                        description=advisory.get("description") or "",
+                        cwes=json.dumps(_normalize_cwe(advisory.get("cwes") or [], limit=None)),
+                        packages=json.dumps(list(advisory.get("packages") or [])),
+                        vulnerable_functions=json.dumps(
+                            list(advisory.get("vulnerable_functions") or [])
+                        ),
+                        published_at=advisory.get("published_at") or "",
+                    )
+                )
+            session.commit()
+        return self.get_upstream_context(repo)
+
+    @normalizes_repo
+    def get_upstream_context(self, repo):
+        with Session(self.engine) as session:
+            context = session.get(UpstreamContext, repo)
+            if context is None:
+                return None
+            advisories = (
+                session.query(UpstreamAdvisory)
+                .filter_by(repo=repo)
+                .order_by(UpstreamAdvisory.id)
+                .all()
+            )
+            return upstream_context_to_dict(context, advisories)
+
+    @normalizes_repo
     def get_target_versions(self, repo):
         with Session(self.engine) as session:
             versions = session.get(TargetVersion, repo)
@@ -864,9 +968,12 @@ class FindingLedgerBackend:
                     ReproductionAttempt.finding_id.in_(ids)
                 ).delete(synchronize_session=False)
             session.query(Finding).filter_by(repo=repo).delete()
-            # The versions belong to the run being cleared: the next run fetches
-            # the source again and resolves its own.
+            # The versions and upstream context belong to the run being
+            # cleared: the next run fetches the source again and resolves its
+            # own.
             session.query(TargetVersion).filter_by(repo=repo).delete()
+            session.query(UpstreamAdvisory).filter_by(repo=repo).delete()
+            session.query(UpstreamContext).filter_by(repo=repo).delete()
             session.commit()
         return f"Cleared {len(ids)} findings for {repo}"
 
@@ -1188,6 +1295,22 @@ def store_reproduction_attempt(
         )
     except InvalidLedgerValueError as exc:
         return f"Error: {exc}"
+
+
+@mcp.tool()
+def get_upstream_context(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+):
+    """Get what was already public upstream when the repo was surveyed.
+
+    Lists the published advisories for the repository and its packages, and
+    its latest release. Recorded by code during the survey; read-only here.
+    """
+    result = backend.get_upstream_context(process_repo(owner, repo))
+    if result is None:
+        return "No upstream context is recorded for this repo; the survey records it."
+    return json.dumps(result)
 
 
 @mcp.tool()

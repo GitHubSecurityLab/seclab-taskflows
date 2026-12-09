@@ -63,7 +63,7 @@ _ZIPBALL_COMMIT = re.compile(r"-([0-9a-f]{7,40})\.zip$", re.IGNORECASE)
 mcp = FastMCP("AuditV2TargetVersions")
 
 
-def _github_client() -> httpx.AsyncClient:
+def github_client() -> httpx.AsyncClient:
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
@@ -116,16 +116,27 @@ def safe_extract_zipball(zip_path: Path, target_dir: Path) -> None:
                 shutil.copyfileobj(source, dest)
 
 
-async def resolve_latest_release(client, owner: str, repo: str):
-    """Return ``(tag, commit)`` for the latest published release, or None if there is none."""
+async def latest_release(client, owner: str, repo: str) -> dict | None:
+    """The latest published release as ``{tag, commit, published_at}``, or None if there is none."""
     response = await client.get(f"/repos/{owner}/{repo}/releases/latest")
     if response.status_code == 404:
         return None
     response.raise_for_status()
-    tag = response.json()["tag_name"]
+    release = response.json()
+    tag = release["tag_name"]
     commit = await client.get(f"/repos/{owner}/{repo}/commits/{quote(tag, safe='')}")
     commit.raise_for_status()
-    return tag, commit.json()["sha"].lower()
+    return {
+        "tag": tag,
+        "commit": commit.json()["sha"].lower(),
+        "published_at": release.get("published_at") or "",
+    }
+
+
+async def resolve_latest_release(client, owner: str, repo: str):
+    """Return ``(tag, commit)`` for the latest published release, or None if there is none."""
+    release = await latest_release(client, owner, repo)
+    return None if release is None else (release["tag"], release["commit"])
 
 
 async def download_release_tree(client, owner: str, repo: str, tag: str, data_dir) -> Path:
@@ -152,7 +163,7 @@ async def prepare(owner: str, repo: str, data_dir) -> dict:
         shutil.rmtree(release_dir)
     tag, commit, reason = "", "", ""
     try:
-        async with _github_client() as client:
+        async with github_client() as client:
             release = await resolve_latest_release(client, owner, repo)
             if release is None:
                 status, reason = RELEASE_NONE, "the target has no published release"

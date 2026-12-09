@@ -144,6 +144,21 @@ REACHABLE_UNKNOWN = "unknown"
 DEFAULT_REACHABILITY = (REACHABLE_YES, REACHABLE_NO, REACHABLE_UNKNOWN)
 
 
+# How much of the upstream context could be fetched. A partial or unavailable
+# record still says so, so a reader can tell "no advisories" from "could not
+# look".
+UPSTREAM_COMPLETE = "complete"
+UPSTREAM_PARTIAL = "partial"
+UPSTREAM_UNAVAILABLE = "unavailable"
+UPSTREAM_STATUSES = (UPSTREAM_COMPLETE, UPSTREAM_PARTIAL, UPSTREAM_UNAVAILABLE)
+
+# Where an advisory was listed: published by the repository itself, or in the
+# global advisory database for one of the repository's packages.
+ADVISORY_SOURCE_REPOSITORY = "repository"
+ADVISORY_SOURCE_GLOBAL = "global"
+ADVISORY_SOURCES = (ADVISORY_SOURCE_REPOSITORY, ADVISORY_SOURCE_GLOBAL)
+
+
 class Finding(Base):
     """A single candidate or confirmed vulnerability in a repository."""
 
@@ -286,3 +301,50 @@ class TargetVersion(Base):
             f"latest_release_tag={self.latest_release_tag}, "
             f"latest_release_status={self.latest_release_status})>"
         )
+
+
+class UpstreamContext(Base):
+    """What was already public about a repository when it was audited.
+
+    One row per repository, written by code that queried the advisory APIs
+    during the survey. Models can read it and never write it: a finding is
+    only treated as already public on the strength of what is recorded here.
+    """
+
+    __tablename__ = "upstream_context"
+
+    repo: Mapped[str] = mapped_column(primary_key=True)
+    status: Mapped[str] = mapped_column(default=UPSTREAM_UNAVAILABLE)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    # JSON list of {"ecosystem", "name", "manifest"} the advisories were looked up for.
+    packages: Mapped[str] = mapped_column(Text, default="[]")
+    latest_release_tag: Mapped[str] = mapped_column(default="")
+    latest_release_commit: Mapped[str] = mapped_column(default="")
+    latest_release_published_at: Mapped[str] = mapped_column(default="")
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class UpstreamAdvisory(Base):
+    """A published, non-withdrawn advisory that applies to the audited repository.
+
+    Advisory severity and scores are deliberately not stored. The ledger
+    records no severity for its own findings, and copying one in from an
+    advisory would bring the rating back through a side door.
+    """
+
+    __tablename__ = "upstream_advisory"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    repo: Mapped[str] = mapped_column(index=True)
+    advisory_id: Mapped[str]
+    cve_id: Mapped[str] = mapped_column(default="")
+    # JSON list drawn from ADVISORY_SOURCES.
+    sources: Mapped[str] = mapped_column(Text, default="[]")
+    url: Mapped[str] = mapped_column(default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    # JSON lists.
+    cwes: Mapped[str] = mapped_column(Text, default="[]")
+    packages: Mapped[str] = mapped_column(Text, default="[]")
+    vulnerable_functions: Mapped[str] = mapped_column(Text, default="[]")
+    published_at: Mapped[str] = mapped_column(default="")

@@ -621,6 +621,40 @@ class TestReproductionTargets:
             ledger.record_target_versions(REPO, "a1b2c3d", "v1", "f00d", "probably", "")
 
 
+# A published advisory as the survey's upstream step records it.
+ADVISORY = {
+    "advisory_id": "GHSA-aaaa-aaaa-0001",
+    "cve_id": "CVE-2026-0001",
+    "sources": ["repository"],
+    "url": "https://github.com/advisories/GHSA-aaaa-aaaa-0001",
+    "summary": "Path traversal in file download",
+    "description": "The download handler in api/files.py joins the name unchecked.",
+    "cwes": ["CWE-22"],
+    "packages": [{"ecosystem": "pip", "name": "acme-widget"}],
+    "vulnerable_functions": [],
+    "published_at": "2026-01-02T00:00:00Z",
+}
+
+
+class TestUpstreamContext:
+    def test_a_new_record_replaces_the_old_and_clearing_removes_it(self, ledger):
+        ledger.record_upstream_context(REPO, "complete", "", [], {"tag": "v2.4.0"}, [ADVISORY])
+        ledger.record_upstream_context(REPO, "partial", "global advisories: HTTP 500", [], None, [])
+
+        context = ledger.get_upstream_context(REPO)
+        assert context["status"] == "partial"
+        assert context["reason"] == "global advisories: HTTP 500"
+        assert context["advisories"] == []
+        assert context["latest_release"]["tag"] == ""
+
+        ledger.clear_findings_for_repo(REPO)
+        assert ledger.get_upstream_context(REPO) is None
+
+    def test_invalid_status_is_rejected(self, ledger):
+        with pytest.raises(InvalidLedgerValueError):
+            ledger.record_upstream_context(REPO, "mostly", "", [], None, [])
+
+
 class TestAttribution:
     def test_attribution_records_the_proposing_model(self, ledger):
         finding_id = _add_finding(ledger, proposed_by="")
@@ -941,6 +975,7 @@ class TestServerWiring:
             "adjudicate_finding",
             "merge_duplicate_finding",
             "store_reproduction_attempt",
+            "get_upstream_context",
             "get_ledger_summary",
             "clear_findings_for_repo",
         }
