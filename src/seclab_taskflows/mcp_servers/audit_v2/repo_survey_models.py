@@ -25,6 +25,10 @@ from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
 
+# The survey's database file. The finding ledger opens it read-only to check
+# that a documented-by-design reference names a statement that exists.
+SURVEY_DB_FILENAME = "repo_survey.db"
+
 # What kind of thing a component is. This is descriptive, not a taxonomy to
 # argue about; it exists so a hunter knows how the code is reached.
 KIND_APPLICATION = "application"
@@ -68,6 +72,21 @@ TRUST_BOUNDARIES = (
 )
 
 
+# Where a security statement was found. These are the project's own words about
+# what it defends against and what it leaves to the user; recording which kind
+# of document said it lets a reader weigh a README aside against a threat model.
+STATEMENT_SECURITY_POLICY = "security_policy"
+STATEMENT_THREAT_MODEL = "threat_model"
+STATEMENT_SECURITY_DOCS = "security_docs"
+STATEMENT_DOC_SECTION = "doc_section"
+STATEMENT_SOURCES = (
+    STATEMENT_SECURITY_POLICY,
+    STATEMENT_THREAT_MODEL,
+    STATEMENT_SECURITY_DOCS,
+    STATEMENT_DOC_SECTION,
+)
+
+
 class Component(Base):
     """A unit of functionality that can be reasoned about on its own."""
 
@@ -105,6 +124,26 @@ class EntryPoint(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
+class SecurityStatement(Base):
+    """An excerpt of the project's own documentation about its security.
+
+    Written only by code that read the file, never by a model, so a reference
+    to one is a reference to text the project actually published.
+    """
+
+    __tablename__ = "security_statement_v2"
+
+    id = Column(Integer, primary_key=True)
+    repo = Column(String, index=True, nullable=False)
+    path = Column(String, nullable=False)
+    source = Column(String, nullable=False)
+    heading = Column(String, default="")
+    start_line = Column(Integer, nullable=False)
+    end_line = Column(Integer, nullable=False)
+    text = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 # These projections are the wire contract the taskflows declare `outputs` against,
 # so they live here, importable without starting a server or opening a database.
 def component_to_dict(c: Component) -> dict:
@@ -132,4 +171,17 @@ def entry_point_to_dict(e: EntryPoint) -> dict:
         "untrusted_input": e.untrusted_input,
         "variables": e.variables,
         "notes": e.notes,
+    }
+
+
+def security_statement_to_dict(s: SecurityStatement) -> dict:
+    return {
+        "statement_id": s.id,
+        "repo": s.repo,
+        "path": s.path,
+        "source": s.source,
+        "heading": s.heading,
+        "start_line": s.start_line,
+        "end_line": s.end_line,
+        "text": s.text,
     }

@@ -59,6 +59,23 @@ taskflow:
       toolboxes:
         - seclab_taskflows.toolboxes.local_gh_resources
 
+  # A shell step rather than a model: code reads the project's own security
+  # documentation and stores excerpts with their paths and line ranges. Later
+  # stages can cite an excerpt only by the id recorded here, so a by-design
+  # argument always rests on text the project actually published.
+  - task:
+      must_complete: true
+      headless: true
+      exclude_from_context: true
+      name: collect security statements
+      description: Record the project's own security statements, read from its files by code.
+      env:
+        AUDIT_V2_REPO: "{{ globals.repo }}"
+        AUDIT_V2_SOURCE_DIR: "{{ env('CONTAINER_WORKSPACE', required=False) or env('DATA_DIR') ~ '/repo_under_test' }}"
+        REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
+      run: |
+        python -m seclab_taskflows.mcp_servers.audit_v2.security_statements "$AUDIT_V2_REPO"
+
   - task:
       must_complete: true
       model: survey

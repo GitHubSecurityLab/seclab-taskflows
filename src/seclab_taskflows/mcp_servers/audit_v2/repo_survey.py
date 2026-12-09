@@ -24,12 +24,16 @@ from .schema_init import open_state_engine
 from .repo_survey_models import (
     COMPONENT_KINDS,
     KIND_OTHER,
+    STATEMENT_SOURCES,
+    SURVEY_DB_FILENAME,
     TRUST_BOUNDARIES,
     Base,
     Component,
     EntryPoint,
+    SecurityStatement,
     component_to_dict,
     entry_point_to_dict,
+    security_statement_to_dict,
 )
 
 logging.basicConfig(
@@ -68,7 +72,10 @@ class RepoSurveyBackend:
     def __init__(self, state_dir: str):
         self.state_dir = state_dir
         self.engine = open_state_engine(
-            state_dir, "repo_survey.db", Base, [Component.__table__, EntryPoint.__table__]
+            state_dir,
+            SURVEY_DB_FILENAME,
+            Base,
+            [Component.__table__, EntryPoint.__table__, SecurityStatement.__table__],
         )
 
     def dispose(self):
@@ -238,10 +245,55 @@ class RepoSurveyBackend:
             }
 
     @normalizes_repo
+    def record_security_statements(self, repo, statements):
+        """Replace the repo's security statements. Not exposed as a tool.
+
+        Called by the code that read the project's documentation, so the text
+        a later stage cites is the text the project published. Each statement
+        is a dict with ``path``, ``source``, ``heading``, ``start_line``,
+        ``end_line`` and ``text``.
+        """
+        with Session(self.engine) as session:
+            session.query(SecurityStatement).filter(SecurityStatement.repo == repo).delete()
+            for statement in statements:
+                source = _require(statement.get("source"), STATEMENT_SOURCES, "source")
+                session.add(
+                    SecurityStatement(
+                        repo=repo,
+                        path=statement["path"],
+                        source=source,
+                        heading=statement.get("heading") or "",
+                        start_line=int(statement["start_line"]),
+                        end_line=int(statement["end_line"]),
+                        text=statement["text"],
+                    )
+                )
+            session.commit()
+            rows = (
+                session.query(SecurityStatement)
+                .filter(SecurityStatement.repo == repo)
+                .order_by(SecurityStatement.id)
+                .all()
+            )
+            return [security_statement_to_dict(s) for s in rows]
+
+    @normalizes_repo
+    def get_security_statements(self, repo):
+        with Session(self.engine) as session:
+            rows = (
+                session.query(SecurityStatement)
+                .filter(SecurityStatement.repo == repo)
+                .order_by(SecurityStatement.id)
+                .all()
+            )
+            return [security_statement_to_dict(s) for s in rows]
+
+    @normalizes_repo
     def clear_survey(self, repo):
         with Session(self.engine) as session:
             components = session.query(Component).filter(Component.repo == repo).delete()
             session.query(EntryPoint).filter(EntryPoint.repo == repo).delete()
+            session.query(SecurityStatement).filter(SecurityStatement.repo == repo).delete()
             session.commit()
             return components
 
@@ -359,7 +411,7 @@ def clear_survey_for_repo(
     owner: str = Field(description="The owner of the GitHub repository"),
     repo: str = Field(description="The name of the GitHub repository"),
 ):
-    """Delete every component and entry point recorded for a repository."""
+    """Delete every component, entry point and security statement recorded for a repository."""
     repo = process_repo(owner, repo)
     removed = backend.clear_survey(repo)
     return f"Cleared survey for {repo} ({removed} components)"
