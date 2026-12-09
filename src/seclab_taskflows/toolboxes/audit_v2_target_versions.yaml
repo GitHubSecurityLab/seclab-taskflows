@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: GitHub, Inc.
+# SPDX-License-Identifier: MIT
+
+seclab-taskflow-agent:
+  filetype: toolbox
+  version: "1.0"
+server_params:
+  kind: stdio
+  command: python
+  args: ["-m", "seclab_taskflows.mcp_servers.audit_v2.target_versions"]
+  env:
+    GH_TOKEN: "{{ env('GH_TOKEN') }}"
+    LOCAL_GH_DIR: "{{ env('DATA_DIR') }}"
+    FINDING_LEDGER_DIR: "{{ env('DATA_DIR') }}"
+    LOG_DIR: "{{ env('LOG_DIR') }}"
+
+server_prompt: |
+  ## Target Versions
+
+  Reproduction runs against two versions of the target: the audited commit,
+  which every earlier stage read, and the latest published release, which is
+  what most people actually run. `prepare_latest_release` resolves both,
+  fetches the release source when it differs from the audited commit, and
+  records the result in the finding ledger. Call it once per reproduction run.
