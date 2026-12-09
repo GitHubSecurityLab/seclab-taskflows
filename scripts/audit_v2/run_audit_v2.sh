@@ -139,17 +139,28 @@ for stage in "${STAGES[@]}"; do
     fi
 done
 
-# Source access containers run with CONTAINER_PERSIST, and their name is a hash
-# of image, workspace and network rather than of the workspace's contents. A
-# container left over from a run whose workspace has since been recreated keeps
-# a bind mount on the old directory, so /workspace comes up empty and every
-# stage reads nothing. Drop them and let this run make its own.
-stale=$(docker ps -aq --filter "name=^seclab-persist-" 2>/dev/null || true)
-if [ -n "$stale" ]; then
-    echo "Removing stale persistent containers"
-    # shellcheck disable=SC2086
-    docker rm -f $stale >/dev/null
-fi
+# Every persistent container this run starts is keyed and labelled with a
+# per-run id. The key feeds the container name, so this run never reuses a
+# container left over from an earlier one. That matters because a leftover
+# keeps its bind mount on a workspace that may since have been recreated, and
+# then /workspace comes up empty and every stage reads nothing. The label lets
+# cleanup remove exactly the containers this run created, and nothing that
+# belongs to another audit or another user on the same Docker host.
+RUN_ID="audit-v2-$(date +%Y%m%d%H%M%S)-$$-${RANDOM}"
+export CONTAINER_PERSIST_KEY="${CONTAINER_PERSIST_KEY:+${CONTAINER_PERSIST_KEY}-}${RUN_ID}"
+
+cleanup_containers() {
+    local ours
+    ours=$(docker ps -aq --filter "label=seclab-taskflows.persist-key=${CONTAINER_PERSIST_KEY}" 2>/dev/null || true)
+    if [ -n "$ours" ]; then
+        echo "Removing this run's persistent containers"
+        # shellcheck disable=SC2086
+        docker rm -f $ours >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup_containers EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "audit v2: ${REPO}"
 echo "stages:   ${STAGES[*]}"

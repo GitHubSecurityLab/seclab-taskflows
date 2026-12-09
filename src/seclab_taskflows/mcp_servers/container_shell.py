@@ -18,6 +18,9 @@ toolbox YAML's ``server_params.env`` block):
 - ``CONTAINER_TIMEOUT`` — default per-command timeout in seconds (default 30).
 - ``CONTAINER_PERSIST`` — reuse a deterministic container across runs when truthy.
 - ``CONTAINER_PERSIST_KEY`` — extra key to distinguish persistent containers.
+  A persistent container started under a key is also labelled
+  ``seclab-taskflows.persist-key=<key>``, so whoever chose the key can find and
+  remove exactly those containers.
 - ``CONTAINER_NETWORK`` — Docker network for the container. Defaults to
   ``none`` so the container is egress-locked. Set it to ``bridge``, ``host``, or
   a user-defined network to enable networking.
@@ -110,6 +113,7 @@ _SUPPORTED_TRANSPORTS = ("stdio", "http", "streamable-http", "sse")
 
 _DEFAULT_WORKDIR = "/workspace"
 _DOCKER_TIMEOUT = 30
+PERSIST_KEY_LABEL = "seclab-taskflows.persist-key"
 
 
 def _persistent_name() -> str:
@@ -201,6 +205,10 @@ def _start_container() -> str:
     cmd = ["docker", "run", "-d", "--name", name, "--network", CONTAINER_NETWORK]
     if not CONTAINER_PERSIST:
         cmd.append("--rm")
+    elif CONTAINER_PERSIST_KEY:
+        # The name is a hash and cannot be matched by key, so the label is the
+        # only way a caller can scope cleanup to the containers it caused.
+        cmd += ["--label", f"{PERSIST_KEY_LABEL}={CONTAINER_PERSIST_KEY}"]
     if CONTAINER_WORKSPACE:
         cmd += ["-v", f"{CONTAINER_WORKSPACE}:/workspace:{CONTAINER_WORKSPACE_MOUNT_MODE}"]
     cmd += [CONTAINER_IMAGE, "tail", "-f", "/dev/null"]
