@@ -6,7 +6,7 @@
 The ledger tracks a finding through an explicit lifecycle:
 
 ``candidate`` -> (adversarial contest) -> ``confirmed`` | ``rejected``
-``confirmed`` -> (dynamic reproduction) -> ``reproduced``
+``confirmed`` -> (dynamic reproduction at the audited commit) -> ``reproduced``
 ``candidate`` -> (deduplication) -> ``duplicate``
 
 State is never set directly by a model. It is derived by the backend from
@@ -54,11 +54,66 @@ POSITION_NOT_EXPLOITABLE = "not_exploitable"
 POSITION_UNCERTAIN = "uncertain"
 CONTEST_POSITIONS = (POSITION_EXPLOITABLE, POSITION_NOT_EXPLOITABLE, POSITION_UNCERTAIN)
 
-# Reproduction outcomes.
+# Reproduction outcomes. `not_attempted` exists so a version that was skipped
+# says why, instead of being indistinguishable from one nobody thought about.
 OUTCOME_REPRODUCED = "reproduced"
 OUTCOME_NOT_REPRODUCED = "not_reproduced"
 OUTCOME_INCONCLUSIVE = "inconclusive"
-REPRODUCTION_OUTCOMES = (OUTCOME_REPRODUCED, OUTCOME_NOT_REPRODUCED, OUTCOME_INCONCLUSIVE)
+OUTCOME_NOT_ATTEMPTED = "not_attempted"
+REPRODUCTION_OUTCOMES = (
+    OUTCOME_REPRODUCED,
+    OUTCOME_NOT_REPRODUCED,
+    OUTCOME_INCONCLUSIVE,
+    OUTCOME_NOT_ATTEMPTED,
+)
+
+# Which version of the target a reproduction attempt ran against. Only the
+# audited commit can promote a finding: it is the code every earlier stage
+# read. The latest release is recorded so a reader can tell whether shipped
+# code is affected, which is a different question from whether the bug is real.
+TARGET_AUDITED_COMMIT = "audited_commit"
+TARGET_LATEST_RELEASE = "latest_release"
+REPRODUCTION_TARGETS = (TARGET_AUDITED_COMMIT, TARGET_LATEST_RELEASE)
+
+# What a reproduction actually demonstrated, as opposed to what the finding
+# claims the sink could do. Each recorded effect points at a span of the
+# attempt's captured output, so a reader can score impact from what was shown
+# without trusting a model's summary of it. This is not a severity rating: it
+# records an observation, not a judgement of how much the observation matters.
+EFFECT_REACHABILITY_ONLY = "reachability_only"
+EFFECT_CRASH = "crash"
+EFFECT_RESOURCE_EXHAUSTION = "resource_exhaustion"
+EFFECT_READ = "read"
+EFFECT_WRITE = "write"
+EFFECT_CODE_EXECUTION = "code_execution"
+EFFECT_AUTH_BYPASS = "auth_bypass"
+DEMONSTRATED_EFFECTS = (
+    EFFECT_REACHABILITY_ONLY,
+    EFFECT_CRASH,
+    EFFECT_RESOURCE_EXHAUSTION,
+    EFFECT_READ,
+    EFFECT_WRITE,
+    EFFECT_CODE_EXECUTION,
+    EFFECT_AUTH_BYPASS,
+)
+
+# Shortest excerpt accepted as evidence. Anything shorter is likely to occur in
+# any output by chance ("ok", "1", "200"), which would let an effect cite
+# output that does not show it.
+MIN_EFFECT_EXCERPT_CHARS = 8
+
+# Whether a latest release tree was made available for reproduction, and if
+# not, why. Set by code that resolved the release, never by a model.
+RELEASE_PREPARED = "prepared"
+RELEASE_SAME_AS_AUDITED = "same_as_audited"
+RELEASE_NONE = "no_release"
+RELEASE_UNAVAILABLE = "unavailable"
+LATEST_RELEASE_STATUSES = (
+    RELEASE_PREPARED,
+    RELEASE_SAME_AS_AUDITED,
+    RELEASE_NONE,
+    RELEASE_UNAVAILABLE,
+)
 
 # What an attacker must already have to reach the source. This is half of the
 # precondition pair that replaced a severity rating: severity was a single
@@ -164,11 +219,70 @@ class ReproductionAttempt(Base):
     model: Mapped[str] = mapped_column(default="")
     harness: Mapped[str] = mapped_column(Text, default="")
     outcome: Mapped[str]
+    # Literal output captured from the container. Demonstrated effects point
+    # into this text, so it is kept separate from the model's own explanation.
     observed: Mapped[str] = mapped_column(Text, default="")
+    # The model's explanation: where it stopped, why a version was skipped.
+    notes: Mapped[str] = mapped_column(Text, default="")
+    target: Mapped[str] = mapped_column(default=TARGET_AUDITED_COMMIT)
+    # Commit or tag the attempt ran against, filled in from the recorded
+    # target versions rather than taken from the model.
+    version_ref: Mapped[str] = mapped_column(default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
     def __repr__(self):
         return (
             f"<ReproductionAttempt(id={self.id}, finding_id={self.finding_id}, "
-            f"outcome={self.outcome}, model={self.model})>"
+            f"target={self.target}, outcome={self.outcome}, model={self.model})>"
+        )
+
+
+class ReproductionEffect(Base):
+    """One effect a reproduction demonstrated, backed by a span of its captured output.
+
+    The evidence is stored as offsets into the attempt's ``observed`` text, not
+    as a separate string, so it cannot say anything the captured output does
+    not.
+    """
+
+    __tablename__ = "reproduction_effect"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    attempt_id = Column(Integer, ForeignKey("reproduction_attempt.id", ondelete="CASCADE"))
+    finding_id = Column(Integer, ForeignKey("finding.id", ondelete="CASCADE"))
+    effect: Mapped[str]
+    excerpt_start: Mapped[int]
+    excerpt_end: Mapped[int]
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def __repr__(self):
+        return (
+            f"<ReproductionEffect(id={self.id}, attempt_id={self.attempt_id}, "
+            f"effect={self.effect}, span={self.excerpt_start}:{self.excerpt_end})>"
+        )
+
+
+class TargetVersion(Base):
+    """The versions of a repository that reproduction runs against.
+
+    One row per repository, written by the code that fetched the source and
+    resolved the latest release. Attempts take their ``version_ref`` from here,
+    so the commit or tag a result is reported against is never model-supplied.
+    """
+
+    __tablename__ = "target_version"
+
+    repo: Mapped[str] = mapped_column(primary_key=True)
+    audited_commit: Mapped[str] = mapped_column(default="")
+    latest_release_tag: Mapped[str] = mapped_column(default="")
+    latest_release_commit: Mapped[str] = mapped_column(default="")
+    latest_release_status: Mapped[str] = mapped_column(default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    def __repr__(self):
+        return (
+            f"<TargetVersion(repo={self.repo}, audited_commit={self.audited_commit}, "
+            f"latest_release_tag={self.latest_release_tag}, "
+            f"latest_release_status={self.latest_release_status})>"
         )

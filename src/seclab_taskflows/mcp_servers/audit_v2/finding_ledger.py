@@ -10,13 +10,15 @@ resumable and makes the promotion rules auditable.
 
 Promotion is enforced here, not in prompts: a finding only becomes
 ``confirmed`` through adjudication, and only becomes ``reproduced`` when a
-reproduction attempt observed its flow reaching the sink from a ``confirmed``
-state.
+reproduction attempt at the audited commit observed its flow reaching the sink
+from a ``confirmed`` state. That attempt also has to say what it demonstrated,
+with each effect pointing into the output it captured.
 """
 
 import json
 import logging
 import re
+from datetime import datetime, timezone
 
 from fastmcp import FastMCP
 from pydantic import Field
@@ -27,11 +29,21 @@ from .finding_ledger_models import (
     CONTEST_POSITIONS,
     CONTEST_ROLES,
     DEFAULT_REACHABILITY,
+    DEMONSTRATED_EFFECTS,
+    EFFECT_REACHABILITY_ONLY,
     FINDING_STATES,
+    LATEST_RELEASE_STATUSES,
+    MIN_EFFECT_EXCERPT_CHARS,
+    OUTCOME_NOT_ATTEMPTED,
     OUTCOME_REPRODUCED,
     POSITION_EXPLOITABLE,
     POSITION_NOT_EXPLOITABLE,
+    RELEASE_NONE,
+    RELEASE_PREPARED,
+    RELEASE_SAME_AS_AUDITED,
+    RELEASE_UNAVAILABLE,
     REPRODUCTION_OUTCOMES,
+    REPRODUCTION_TARGETS,
     REQUIRED_ACCESS,
     ROLE_ADJUDICATION,
     ROLE_DEFENSE,
@@ -41,10 +53,14 @@ from .finding_ledger_models import (
     STATE_DUPLICATE,
     STATE_REJECTED,
     STATE_REPRODUCED,
+    TARGET_AUDITED_COMMIT,
+    TARGET_LATEST_RELEASE,
     Base,
     ContestVerdict,
     Finding,
     ReproductionAttempt,
+    ReproductionEffect,
+    TargetVersion,
 )
 from ..utils import normalizes_repo, process_repo
 from .schema_init import open_state_engine
@@ -138,15 +154,129 @@ def verdict_to_dict(v):
     }
 
 
-def attempt_to_dict(a):
+def effect_to_dict(e, observed):
+    """An effect with its evidence read back out of the attempt's captured output."""
+    return {
+        "effect": e.effect,
+        "excerpt": (observed or "")[e.excerpt_start : e.excerpt_end],
+        "excerpt_start": e.excerpt_start,
+        "excerpt_end": e.excerpt_end,
+    }
+
+
+def attempt_to_dict(a, effects=()):
     return {
         "attempt_id": a.id,
         "finding_id": a.finding_id,
         "model": a.model,
+        "target": a.target,
+        "version_ref": a.version_ref,
         "harness": a.harness,
         "outcome": a.outcome,
         "observed": a.observed,
+        "notes": a.notes,
+        "demonstrated_effects": [effect_to_dict(e, a.observed) for e in effects],
     }
+
+
+def target_version_to_dict(v):
+    return {
+        "repo": v.repo,
+        "audited_commit": v.audited_commit,
+        "latest_release_tag": v.latest_release_tag,
+        "latest_release_commit": v.latest_release_commit,
+        "latest_release_status": v.latest_release_status,
+        "reason": v.reason,
+    }
+
+
+def _unique(values) -> list[str]:
+    seen = []
+    for value in values:
+        if value not in seen:
+            seen.append(value)
+    return seen
+
+
+def _unattempted_reason(target, versions) -> str:
+    """Why nothing was recorded at *target*, from what the ledger knows about the versions."""
+    if target == TARGET_AUDITED_COMMIT:
+        return "no reproduction attempt recorded"
+    if versions is None:
+        return "the latest release was not resolved for this run"
+    status = versions.latest_release_status
+    if status == RELEASE_NONE:
+        return "the target has no published release"
+    if status == RELEASE_UNAVAILABLE:
+        return f"the latest release could not be prepared: {versions.reason}"
+    return f"no reproduction attempt recorded against {versions.latest_release_tag}"
+
+
+def _summarise_target(target, attempts, effects_by_attempt, versions) -> dict:
+    """Derive one version's result from the attempts recorded against it.
+
+    A reproduction at a version is not undone by a later failed attempt there,
+    for the same reason a reproduced finding is immune to adjudication. Absent a
+    reproduction, the most recent attempt stands. Absent any attempt, the
+    result is `not_attempted` and the reason is derived from the recorded
+    target versions rather than left blank.
+    """
+    if target == TARGET_AUDITED_COMMIT:
+        default_ref = versions.audited_commit if versions else ""
+    else:
+        default_ref = versions.latest_release_tag if versions else ""
+    at_target = [a for a in attempts if a.target == target]
+    reproduced = [a for a in at_target if a.outcome == OUTCOME_REPRODUCED]
+    if reproduced:
+        return {
+            "result": OUTCOME_REPRODUCED,
+            "version_ref": reproduced[-1].version_ref,
+            "demonstrated_effects": _unique(
+                e.effect for a in reproduced for e in effects_by_attempt.get(a.id, ())
+            ),
+            "attempt_ids": [a.id for a in at_target],
+            "notes": reproduced[-1].notes,
+        }
+    if at_target:
+        last = at_target[-1]
+        return {
+            "result": last.outcome,
+            "version_ref": last.version_ref,
+            "demonstrated_effects": [],
+            "attempt_ids": [a.id for a in at_target],
+            "notes": last.notes,
+        }
+    return {
+        "result": OUTCOME_NOT_ATTEMPTED,
+        "version_ref": default_ref,
+        "demonstrated_effects": [],
+        "attempt_ids": [],
+        "notes": _unattempted_reason(target, versions),
+    }
+
+
+def summarise_reproduction(attempts, effects_by_attempt, versions) -> dict:
+    """Per-version reproduction results for one finding.
+
+    When the latest release is the audited commit, the code is identical, so
+    the audited result is carried over rather than reported as not attempted.
+    """
+    audited = _summarise_target(TARGET_AUDITED_COMMIT, attempts, effects_by_attempt, versions)
+    release = _summarise_target(TARGET_LATEST_RELEASE, attempts, effects_by_attempt, versions)
+    if (
+        not release["attempt_ids"]
+        and versions is not None
+        and versions.latest_release_status == RELEASE_SAME_AS_AUDITED
+    ):
+        release = {
+            **audited,
+            "version_ref": versions.latest_release_tag,
+            "notes": (
+                f"the latest release {versions.latest_release_tag} is the audited "
+                f"commit; result carried over from the audited commit"
+            ),
+        }
+    return {TARGET_AUDITED_COMMIT: audited, TARGET_LATEST_RELEASE: release}
 
 
 class InvalidLedgerValueError(ValueError):
@@ -160,6 +290,68 @@ def _require(value: str, allowed, name: str) -> str:
         msg = f"invalid {name} {value!r}; expected one of: {', '.join(allowed)}"
         raise InvalidLedgerValueError(msg)
     return normalized
+
+
+def _locate_effects(outcome: str, observed: str, effects) -> list[tuple[str, int, int]]:
+    """Validate demonstrated effects and find each excerpt in the captured output.
+
+    An effect is only accepted with an excerpt that occurs verbatim in
+    ``observed``, and it is stored as the span it occupies there. That keeps
+    effects to what the captured output shows: a claim the output does not
+    contain has nothing to point at and is refused.
+    """
+    if effects is None:
+        effects = []
+    if not isinstance(effects, list):
+        msg = "demonstrated_effects must be a list of {effect, excerpt} entries"
+        raise InvalidLedgerValueError(msg)
+    if outcome != OUTCOME_REPRODUCED:
+        if effects:
+            msg = (
+                f"demonstrated_effects can only be recorded with outcome "
+                f"{OUTCOME_REPRODUCED!r}; nothing was demonstrated by a {outcome!r} attempt"
+            )
+            raise InvalidLedgerValueError(msg)
+        return []
+    if not effects:
+        msg = (
+            f"outcome {OUTCOME_REPRODUCED!r} needs at least one demonstrated effect, each "
+            f"with an excerpt copied verbatim from observed. Use "
+            f"{EFFECT_REACHABILITY_ONLY!r} if the marker reaching the sink is all that "
+            f"was shown. Effects: {', '.join(DEMONSTRATED_EFFECTS)}"
+        )
+        raise InvalidLedgerValueError(msg)
+    observed = observed or ""
+    located = []
+    for entry in effects:
+        if not isinstance(entry, dict):
+            msg = f"each demonstrated effect must be an {{effect, excerpt}} object, got {entry!r}"
+            raise InvalidLedgerValueError(msg)
+        effect = _require(entry.get("effect"), DEMONSTRATED_EFFECTS, "effect")
+        excerpt = entry.get("excerpt")
+        if not isinstance(excerpt, str) or len(excerpt.strip()) < MIN_EFFECT_EXCERPT_CHARS:
+            msg = (
+                f"effect {effect!r} needs an excerpt of at least "
+                f"{MIN_EFFECT_EXCERPT_CHARS} characters copied verbatim from observed"
+            )
+            raise InvalidLedgerValueError(msg)
+        start = observed.find(excerpt)
+        if start < 0:
+            msg = (
+                f"the excerpt for effect {effect!r} does not appear in observed. Quote the "
+                f"captured output exactly, and put the output that shows the effect in "
+                f"observed; an effect the captured output does not show cannot be recorded"
+            )
+            raise InvalidLedgerValueError(msg)
+        located.append((effect, start, start + len(excerpt)))
+    names = {effect for effect, _, _ in located}
+    if EFFECT_REACHABILITY_ONLY in names and len(names) > 1:
+        msg = (
+            f"{EFFECT_REACHABILITY_ONLY!r} means nothing beyond reaching the sink was shown, "
+            f"so it cannot be combined with {', '.join(sorted(names - {EFFECT_REACHABILITY_ONLY}))}"
+        )
+        raise InvalidLedgerValueError(msg)
+    return located
 
 
 def _repo_mismatch(finding, repo, action: str):
@@ -197,6 +389,20 @@ class FindingLedgerBackend:
                 Finding.__table__,
                 ContestVerdict.__table__,
                 ReproductionAttempt.__table__,
+                ReproductionEffect.__table__,
+                TargetVersion.__table__,
+            ],
+            # Columns added after the first release of the ledger. Attempts
+            # recorded before per-version reproduction all ran against the
+            # audited tree, so that is what their target defaults to.
+            columns=[
+                ("reproduction_attempt", "notes", "TEXT NOT NULL DEFAULT ''"),
+                (
+                    "reproduction_attempt",
+                    "target",
+                    f"VARCHAR NOT NULL DEFAULT '{TARGET_AUDITED_COMMIT}'",
+                ),
+                ("reproduction_attempt", "version_ref", "VARCHAR NOT NULL DEFAULT ''"),
             ],
         )
 
@@ -475,9 +681,35 @@ class FindingLedgerBackend:
         )
 
     @normalizes_repo
-    def store_reproduction_attempt(self, repo, finding_id, model, harness, outcome, observed):
-        """Record a dynamic reachability attempt; only an observed reachable flow promotes state."""
+    def store_reproduction_attempt(
+        self,
+        repo,
+        finding_id,
+        model,
+        harness,
+        outcome,
+        observed,
+        demonstrated_effects=None,
+        target=TARGET_AUDITED_COMMIT,
+        notes="",
+    ):
+        """Record a dynamic reachability attempt against one version of the target.
+
+        Only a ``reproduced`` outcome at the audited commit promotes, and only
+        from ``confirmed``: that is the code every earlier stage read. A result
+        at the latest release is recorded information about shipped code and
+        never changes state.
+
+        A ``reproduced`` outcome must say what it demonstrated, as effects that
+        each quote the captured output in ``observed``. The commit or tag is
+        taken from the recorded target versions, not from the caller.
+        """
         outcome = _require(outcome, REPRODUCTION_OUTCOMES, "outcome")
+        target = _require(target or TARGET_AUDITED_COMMIT, REPRODUCTION_TARGETS, "target")
+        if outcome == OUTCOME_NOT_ATTEMPTED and not (notes or "").strip():
+            msg = f"outcome {OUTCOME_NOT_ATTEMPTED!r} needs the reason in notes"
+            raise InvalidLedgerValueError(msg)
+        located = _locate_effects(outcome, observed, demonstrated_effects)
         with Session(self.engine) as session:
             finding = session.get(Finding, finding_id)
             if finding is None:
@@ -485,29 +717,137 @@ class FindingLedgerBackend:
             mismatch = _repo_mismatch(finding, repo, "record a reproduction attempt")
             if mismatch:
                 return mismatch
-            session.add(
-                ReproductionAttempt(
-                    finding_id=finding_id,
-                    repo=repo,
-                    model=model or "",
-                    harness=harness or "",
-                    outcome=outcome,
-                    observed=observed or "",
-                )
+            versions = session.get(TargetVersion, repo)
+            if target == TARGET_AUDITED_COMMIT:
+                version_ref = versions.audited_commit if versions else ""
+            else:
+                status = versions.latest_release_status if versions else ""
+                if outcome != OUTCOME_NOT_ATTEMPTED and status != RELEASE_PREPARED:
+                    return (
+                        f"No latest release tree was prepared for {repo} (status: "
+                        f"{status or 'not resolved'}), so nothing can have run against it. "
+                        f"Record outcome {OUTCOME_NOT_ATTEMPTED!r} with the reason in notes."
+                    )
+                version_ref = versions.latest_release_tag if versions else ""
+            attempt = ReproductionAttempt(
+                finding_id=finding_id,
+                repo=repo,
+                model=model or "",
+                harness=harness or "",
+                outcome=outcome,
+                observed=observed or "",
+                notes=notes or "",
+                target=target,
+                version_ref=version_ref,
             )
+            session.add(attempt)
+            session.flush()
+            for effect, start, end in located:
+                session.add(
+                    ReproductionEffect(
+                        attempt_id=attempt.id,
+                        finding_id=finding_id,
+                        effect=effect,
+                        excerpt_start=start,
+                        excerpt_end=end,
+                    )
+                )
             promoted = False
-            if outcome == OUTCOME_REPRODUCED and finding.state == STATE_CONFIRMED:
+            if (
+                outcome == OUTCOME_REPRODUCED
+                and target == TARGET_AUDITED_COMMIT
+                and finding.state == STATE_CONFIRMED
+            ):
                 finding.state = STATE_REPRODUCED
                 promoted = True
+            state = finding.state
             session.commit()
-            if promoted:
-                return f"Finding {finding_id} reproduced; state is now {STATE_REPRODUCED}"
-            if outcome == OUTCOME_REPRODUCED:
-                return (
-                    f"Recorded reproduction for finding {finding_id}, but its state is "
-                    f"{finding.state!r} (must be {STATE_CONFIRMED!r} to be promoted)"
-                )
-            return f"Recorded {outcome} reproduction attempt for finding {finding_id}"
+        effects = ", ".join(_unique(effect for effect, _, _ in located))
+        at = f"{target} {version_ref}".rstrip()
+        if promoted:
+            return (
+                f"Finding {finding_id} reproduced at {at} (demonstrated: {effects}); "
+                f"state is now {STATE_REPRODUCED}"
+            )
+        if target == TARGET_LATEST_RELEASE:
+            return (
+                f"Recorded {outcome} at {at} for finding {finding_id}. The latest "
+                f"release result is recorded information and does not change state "
+                f"({state!r})"
+            )
+        if outcome == OUTCOME_REPRODUCED:
+            return (
+                f"Recorded reproduction for finding {finding_id}, but its state is "
+                f"{state!r} (must be {STATE_CONFIRMED!r} to be promoted)"
+            )
+        return f"Recorded {outcome} reproduction attempt at {at} for finding {finding_id}"
+
+    @normalizes_repo
+    def record_target_versions(
+        self,
+        repo,
+        audited_commit,
+        latest_release_tag,
+        latest_release_commit,
+        latest_release_status,
+        reason="",
+    ):
+        """Record which versions reproduction runs against. Not exposed as a ledger tool.
+
+        Written by the code that fetched the source and resolved the latest
+        release, so the versions a result is reported against are facts the
+        pipeline established rather than values a model typed in.
+        """
+        latest_release_status = _require(
+            latest_release_status, LATEST_RELEASE_STATUSES, "latest_release_status"
+        )
+        with Session(self.engine) as session:
+            versions = session.get(TargetVersion, repo) or TargetVersion(repo=repo)
+            versions.audited_commit = audited_commit or ""
+            versions.latest_release_tag = latest_release_tag or ""
+            versions.latest_release_commit = latest_release_commit or ""
+            versions.latest_release_status = latest_release_status
+            versions.reason = reason or ""
+            versions.updated_at = datetime.now(timezone.utc)
+            session.add(versions)
+            session.commit()
+            return target_version_to_dict(versions)
+
+    @normalizes_repo
+    def get_target_versions(self, repo):
+        with Session(self.engine) as session:
+            versions = session.get(TargetVersion, repo)
+            return target_version_to_dict(versions) if versions else None
+
+    def _reproduction_views(self, session, repo, finding_ids) -> dict:
+        """Per-finding effects and per-version results, loaded in bulk."""
+        if not finding_ids:
+            return {}
+        attempts = (
+            session.query(ReproductionAttempt)
+            .filter(ReproductionAttempt.finding_id.in_(finding_ids))
+            .order_by(ReproductionAttempt.id)
+            .all()
+        )
+        effects_by_attempt: dict[int, list] = {}
+        for effect in (
+            session.query(ReproductionEffect)
+            .filter(ReproductionEffect.finding_id.in_(finding_ids))
+            .order_by(ReproductionEffect.id)
+        ):
+            effects_by_attempt.setdefault(effect.attempt_id, []).append(effect)
+        versions = session.get(TargetVersion, repo)
+        views = {}
+        for finding_id in finding_ids:
+            own = [a for a in attempts if a.finding_id == finding_id]
+            results = summarise_reproduction(own, effects_by_attempt, versions)
+            views[finding_id] = {
+                "demonstrated_effects": results[TARGET_AUDITED_COMMIT]["demonstrated_effects"],
+                "reproduction_results": results,
+                "attempts": own,
+                "effects_by_attempt": effects_by_attempt,
+            }
+        return views
 
     @normalizes_repo
     def clear_findings_for_repo(self, repo):
@@ -517,10 +857,16 @@ class FindingLedgerBackend:
                 session.query(ContestVerdict).filter(ContestVerdict.finding_id.in_(ids)).delete(
                     synchronize_session=False
                 )
+                session.query(ReproductionEffect).filter(
+                    ReproductionEffect.finding_id.in_(ids)
+                ).delete(synchronize_session=False)
                 session.query(ReproductionAttempt).filter(
                     ReproductionAttempt.finding_id.in_(ids)
                 ).delete(synchronize_session=False)
             session.query(Finding).filter_by(repo=repo).delete()
+            # The versions belong to the run being cleared: the next run fetches
+            # the source again and resolves its own.
+            session.query(TargetVersion).filter_by(repo=repo).delete()
             session.commit()
         return f"Cleared {len(ids)} findings for {repo}"
 
@@ -532,7 +878,16 @@ class FindingLedgerBackend:
             query = session.query(Finding).filter_by(repo=repo)
             if state:
                 query = query.filter_by(state=state)
-            return [finding_to_dict(f) for f in query.all()]
+            findings = query.all()
+            views = self._reproduction_views(session, repo, [f.id for f in findings])
+            return [
+                {
+                    **finding_to_dict(f),
+                    "demonstrated_effects": views[f.id]["demonstrated_effects"],
+                    "reproduction_results": views[f.id]["reproduction_results"],
+                }
+                for f in findings
+            ]
 
     def get_finding(self, finding_id):
         with Session(self.engine) as session:
@@ -544,9 +899,12 @@ class FindingLedgerBackend:
                 verdict_to_dict(v)
                 for v in session.query(ContestVerdict).filter_by(finding_id=finding_id).all()
             ]
+            view = self._reproduction_views(session, finding.repo, [finding_id])[finding_id]
+            data["demonstrated_effects"] = view["demonstrated_effects"]
+            data["reproduction_results"] = view["reproduction_results"]
             data["reproduction_attempts"] = [
-                attempt_to_dict(a)
-                for a in session.query(ReproductionAttempt).filter_by(finding_id=finding_id).all()
+                attempt_to_dict(a, view["effects_by_attempt"].get(a.id, ()))
+                for a in view["attempts"]
             ]
             return data
 
@@ -775,14 +1133,58 @@ def store_reproduction_attempt(
     finding_id: int = Field(description="The ID of the finding being validated"),
     outcome: str = Field(description=f"One of: {', '.join(REPRODUCTION_OUTCOMES)}"),
     harness: str = Field(description="The exact commands you ran to build, start and probe the target", default=""),
-    observed: str = Field(description="The actual container output showing whether the marker reached the sink", default=""),
+    observed: str = Field(
+        description=(
+            "Literal container output, copied verbatim, showing whether the marker "
+            "reached the sink. Only captured output goes here; put your own "
+            "explanation in notes. Demonstrated effects must quote this text."
+        ),
+        default="",
+    ),
     model: str = Field(description="Label of the model that ran the attempt", default=""),
+    target: str = Field(
+        description=(
+            f"Which version the attempt ran against, one of: {', '.join(REPRODUCTION_TARGETS)}. "
+            "The ledger fills in the commit or tag itself."
+        ),
+        default=TARGET_AUDITED_COMMIT,
+    ),
+    demonstrated_effects: list[dict] = Field(
+        description=(
+            "Required when outcome is reproduced, and only allowed then. One entry per "
+            "effect the attempt actually demonstrated, as {'effect': <one of: "
+            f"{', '.join(DEMONSTRATED_EFFECTS)}>, 'excerpt': <at least "
+            f"{MIN_EFFECT_EXCERPT_CHARS} characters copied verbatim from observed that "
+            f"show it>}}. Use {EFFECT_REACHABILITY_ONLY} alone when reaching the sink is "
+            "all that was shown."
+        ),
+        default_factory=list,
+    ),
+    notes: str = Field(
+        description=(
+            "Your explanation: what happened, where you stopped, which preconditions "
+            "turned out to differ. Required when outcome is not_attempted, as the reason."
+        ),
+        default="",
+    ),
 ):
-    """Record a dynamic reachability-validation attempt run inside the sandboxed container."""
+    """Record a dynamic reachability-validation attempt run inside the sandboxed container.
+
+    Only a reproduced outcome at the audited commit promotes a confirmed finding.
+    An effect whose excerpt does not appear in observed is refused.
+    """
     repo = process_repo(owner, repo)
     try:
         return backend.store_reproduction_attempt(
-            repo, finding_id, model, harness, outcome, observed
+            repo,
+            finding_id,
+            model,
+            harness,
+            outcome,
+            observed,
+            demonstrated_effects,
+            target,
+            notes,
         )
     except InvalidLedgerValueError as exc:
         return f"Error: {exc}"

@@ -11,6 +11,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from sqlalchemy import create_engine, text
 
 from seclab_taskflow_agent.available_tools import AvailableTools
 from seclab_taskflow_agent.models import ToolboxDocument
@@ -21,6 +22,9 @@ from seclab_taskflows.mcp_servers.audit_v2.finding_ledger import (
     mcp,
 )
 from seclab_taskflows.mcp_servers.audit_v2.finding_ledger_models import (
+    Base,
+    ContestVerdict,
+    Finding,
     STATE_CANDIDATE,
     STATE_CONFIRMED,
     STATE_DUPLICATE,
@@ -83,6 +87,27 @@ def _confirm(ledger, finding_id, rationale="reachable", repo=REPO, **overrides):
         **overrides,
     }
     return ledger.adjudicate_finding(repo, finding_id, "exploitable", rationale, **preconditions)
+
+
+# Captured output from a synthetic reproduction: a control request, then a
+# neutral marker reaching the sink.
+OBSERVED = (
+    "$ curl -s 'http://127.0.0.1:8080/download?name=report.txt'\n"
+    "quarterly numbers\n"
+    "$ curl -s 'http://127.0.0.1:8080/download?name=../POC_MARKER_7f3a.txt'\n"
+    "open() called with path=/srv/app/../POC_MARKER_7f3a.txt\n"
+    "POC_MARKER_7f3a file contents\n"
+)
+REACHED = {"effect": "reachability_only", "excerpt": "path=/srv/app/../POC_MARKER_7f3a.txt"}
+
+
+def _reproduce(ledger, finding_id, repo=REPO, outcome="reproduced", effects=None, **kwargs):
+    """Record a reproduction attempt whose effects quote the captured output."""
+    if effects is None:
+        effects = [REACHED] if outcome == "reproduced" else []
+    return ledger.store_reproduction_attempt(
+        repo, finding_id, "reproducer", "curl ...", outcome, OBSERVED, effects, **kwargs
+    )
 
 
 class TestFindingCreation:
@@ -340,16 +365,12 @@ class TestReproductionGate:
     def test_reproduction_promotes_only_from_confirmed(self, ledger):
         finding_id = _contested_finding(ledger)
         _confirm(ledger, finding_id, "reachable")
-        ledger.store_reproduction_attempt(
-            REPO, finding_id, "reproducer", "curl ...", "reproduced", "read /etc/passwd"
-        )
+        _reproduce(ledger, finding_id)
         assert ledger.get_finding(finding_id)["state"] == STATE_REPRODUCED
 
     def test_candidate_cannot_be_promoted_by_reproduction(self, ledger):
         finding_id = _add_finding(ledger)
-        message = ledger.store_reproduction_attempt(
-            REPO, finding_id, "reproducer", "curl ...", "reproduced", "read /etc/passwd"
-        )
+        message = _reproduce(ledger, finding_id)
         assert ledger.get_finding(finding_id)["state"] == STATE_CANDIDATE
         assert "must be" in message
 
@@ -364,9 +385,7 @@ class TestReproductionGate:
     def test_reproduced_finding_is_not_downgraded_by_adjudication(self, ledger):
         finding_id = _contested_finding(ledger)
         _confirm(ledger, finding_id, "reachable")
-        ledger.store_reproduction_attempt(
-            REPO, finding_id, "reproducer", "curl ...", "reproduced", "read /etc/passwd"
-        )
+        _reproduce(ledger, finding_id)
         ledger.adjudicate_finding(REPO, finding_id, "not_exploitable", "second thoughts")
         assert ledger.get_finding(finding_id)["state"] == STATE_REPRODUCED
 
@@ -386,9 +405,7 @@ class TestReproductionGate:
 
     def test_reproduction_refuses_to_cross_repositories(self, ledger):
         foreign = _add_finding(ledger, repo="acme/other")
-        result = ledger.store_reproduction_attempt(
-            REPO, foreign, "reproducer", "curl ...", "reproduced", "marker reached"
-        )
+        result = _reproduce(ledger, foreign)
         assert "refusing to record a reproduction attempt across repositories" in result
         assert ledger.get_finding(foreign)["reproduction_attempts"] == []
 
@@ -397,6 +414,211 @@ class TestReproductionGate:
         result = ledger.adjudicate_finding(REPO, foreign, "exploitable", "reachable")
         assert "refusing to adjudicate across repositories" in result
         assert ledger.get_finding(foreign)["state"] == STATE_CANDIDATE
+
+
+class TestDemonstratedEffects:
+    """A reproduction says what it demonstrated, and only by quoting what it captured."""
+
+    def _confirmed(self, ledger):
+        finding_id = _contested_finding(ledger)
+        _confirm(ledger, finding_id, "reachable")
+        return finding_id
+
+    def test_effects_are_stored_as_spans_of_the_captured_output(self, ledger):
+        finding_id = self._confirmed(ledger)
+        excerpt = "POC_MARKER_7f3a file contents"
+        _reproduce(ledger, finding_id, effects=[{"effect": "read", "excerpt": excerpt}])
+
+        finding = ledger.get_finding(finding_id)
+        start = OBSERVED.index(excerpt)
+        assert finding["reproduction_attempts"][0]["demonstrated_effects"] == [
+            {
+                "effect": "read",
+                "excerpt": excerpt,
+                "excerpt_start": start,
+                "excerpt_end": start + len(excerpt),
+            }
+        ]
+        assert finding["demonstrated_effects"] == ["read"]
+        assert ledger.get_findings(REPO)[0]["demonstrated_effects"] == ["read"]
+
+    def test_several_effects_can_be_recorded(self, ledger):
+        finding_id = self._confirmed(ledger)
+        _reproduce(
+            ledger,
+            finding_id,
+            effects=[
+                {"effect": "read", "excerpt": "POC_MARKER_7f3a file contents"},
+                {"effect": "write", "excerpt": "open() called with path"},
+            ],
+        )
+        assert ledger.get_finding(finding_id)["demonstrated_effects"] == ["read", "write"]
+
+    @pytest.mark.parametrize(
+        ("outcome", "effects"),
+        [
+            pytest.param("reproduced", [], id="reproduced-needs-an-effect"),
+            pytest.param(
+                "reproduced",
+                [{"effect": "code_execution", "excerpt": "uid=0(root) gid=0(root)"}],
+                id="excerpt-not-in-captured-output",
+            ),
+            pytest.param(
+                "reproduced",
+                [{"effect": "read", "excerpt": "POC"}],
+                id="excerpt-too-short-to-be-evidence",
+            ),
+            pytest.param(
+                "reproduced",
+                [{"effect": "read"}],
+                id="effect-without-excerpt",
+            ),
+            pytest.param(
+                "reproduced",
+                [{"effect": "data_exfiltration", "excerpt": "POC_MARKER_7f3a file contents"}],
+                id="unknown-effect",
+            ),
+            pytest.param(
+                "reproduced",
+                [REACHED, {"effect": "read", "excerpt": "POC_MARKER_7f3a file contents"}],
+                id="reachability-only-with-another-effect",
+            ),
+            pytest.param("not_reproduced", [REACHED], id="effect-on-an-attempt-that-failed"),
+        ],
+    )
+    def test_unsupported_effects_are_refused_and_nothing_is_recorded(
+        self, ledger, outcome, effects
+    ):
+        finding_id = self._confirmed(ledger)
+        with pytest.raises(InvalidLedgerValueError):
+            _reproduce(ledger, finding_id, outcome=outcome, effects=effects)
+
+        finding = ledger.get_finding(finding_id)
+        assert finding["state"] == STATE_CONFIRMED
+        assert finding["reproduction_attempts"] == []
+
+    def test_older_reproduced_attempts_read_back_with_no_effects(self, ledger):
+        """Attempts recorded before effects existed must not appear to have shown any."""
+        finding_id = self._confirmed(ledger)
+        _reproduce(ledger, finding_id, outcome="not_reproduced")
+        assert ledger.get_finding(finding_id)["demonstrated_effects"] == []
+
+
+class TestReproductionTargets:
+    """Per-version results are recorded, and only the audited commit promotes."""
+
+    def _confirmed_with_release(self, ledger, status="prepared", reason=""):
+        ledger.record_target_versions(REPO, "a1b2c3d", "v2.4.0", "9f8e7d6c", status, reason)
+        finding_id = _contested_finding(ledger)
+        _confirm(ledger, finding_id, "reachable")
+        return finding_id
+
+    def test_latest_release_result_does_not_promote(self, ledger):
+        finding_id = self._confirmed_with_release(ledger)
+        message = _reproduce(ledger, finding_id, target="latest_release")
+
+        finding = ledger.get_finding(finding_id)
+        assert finding["state"] == STATE_CONFIRMED
+        assert "does not change state" in message
+        release = finding["reproduction_results"]["latest_release"]
+        assert release["result"] == "reproduced"
+        assert release["version_ref"] == "v2.4.0"
+        assert release["demonstrated_effects"] == ["reachability_only"]
+        assert finding["reproduction_results"]["audited_commit"]["result"] == "not_attempted"
+        # Effects at the latest release do not stand in for the audited commit.
+        assert finding["demonstrated_effects"] == []
+
+    def test_each_version_keeps_its_own_result(self, ledger):
+        finding_id = self._confirmed_with_release(ledger)
+        _reproduce(ledger, finding_id)
+        _reproduce(
+            ledger,
+            finding_id,
+            outcome="not_reproduced",
+            target="latest_release",
+            notes="the release validates the name before opening it",
+        )
+
+        finding = ledger.get_finding(finding_id)
+        assert finding["state"] == STATE_REPRODUCED
+        results = finding["reproduction_results"]
+        assert results["audited_commit"]["result"] == "reproduced"
+        # The ref comes from the recorded versions, not from the caller.
+        assert results["audited_commit"]["version_ref"] == "a1b2c3d"
+        assert results["latest_release"]["result"] == "not_reproduced"
+        assert results["latest_release"]["notes"].startswith("the release validates")
+        refs = [(a["target"], a["version_ref"]) for a in finding["reproduction_attempts"]]
+        assert refs == [("audited_commit", "a1b2c3d"), ("latest_release", "v2.4.0")]
+
+    def test_a_later_failure_does_not_undo_a_reproduction_at_a_version(self, ledger):
+        finding_id = self._confirmed_with_release(ledger)
+        _reproduce(ledger, finding_id)
+        _reproduce(ledger, finding_id, outcome="inconclusive", notes="port already in use")
+
+        finding = ledger.get_finding(finding_id)
+        assert finding["state"] == STATE_REPRODUCED
+        assert finding["reproduction_results"]["audited_commit"]["result"] == "reproduced"
+
+    def test_latest_release_needs_a_prepared_release_tree(self, ledger):
+        finding_id = _contested_finding(ledger)
+        _confirm(ledger, finding_id, "reachable")
+
+        message = _reproduce(ledger, finding_id, target="latest_release")
+
+        assert "No latest release tree was prepared" in message
+        assert ledger.get_finding(finding_id)["reproduction_attempts"] == []
+
+    def test_not_attempted_needs_a_reason(self, ledger):
+        finding_id = self._confirmed_with_release(ledger)
+        with pytest.raises(InvalidLedgerValueError):
+            _reproduce(ledger, finding_id, outcome="not_attempted", target="latest_release")
+        _reproduce(
+            ledger,
+            finding_id,
+            outcome="not_attempted",
+            target="latest_release",
+            notes="the affected module was removed before the release",
+        )
+        release = ledger.get_finding(finding_id)["reproduction_results"]["latest_release"]
+        assert release["result"] == "not_attempted"
+        assert release["notes"] == "the affected module was removed before the release"
+
+    def test_invalid_target_is_rejected(self, ledger):
+        finding_id = self._confirmed_with_release(ledger)
+        with pytest.raises(InvalidLedgerValueError):
+            _reproduce(ledger, finding_id, target="main_branch")
+
+    @pytest.mark.parametrize(
+        ("status", "reason", "expected"),
+        [
+            ("no_release", "", "no published release"),
+            ("unavailable", "HTTP 503", "could not be prepared: HTTP 503"),
+            ("prepared", "", "no reproduction attempt recorded against v2.4.0"),
+        ],
+    )
+    def test_an_unattempted_release_says_why(self, ledger, status, reason, expected):
+        finding_id = self._confirmed_with_release(ledger, status, reason)
+        release = ledger.get_finding(finding_id)["reproduction_results"]["latest_release"]
+        assert release["result"] == "not_attempted"
+        assert expected in release["notes"]
+
+    def test_a_release_at_the_audited_commit_carries_the_audited_result(self, ledger):
+        finding_id = self._confirmed_with_release(ledger, "same_as_audited")
+        _reproduce(ledger, finding_id)
+
+        release = ledger.get_finding(finding_id)["reproduction_results"]["latest_release"]
+        assert release["result"] == "reproduced"
+        assert release["version_ref"] == "v2.4.0"
+        assert "is the audited commit" in release["notes"]
+
+    def test_versions_are_cleared_with_the_repo(self, ledger):
+        self._confirmed_with_release(ledger)
+        ledger.clear_findings_for_repo(REPO)
+        assert ledger.get_target_versions(REPO) is None
+
+    def test_invalid_release_status_is_rejected(self, ledger):
+        with pytest.raises(InvalidLedgerValueError):
+            ledger.record_target_versions(REPO, "a1b2c3d", "v1", "f00d", "probably", "")
 
 
 class TestAttribution:
@@ -614,9 +836,7 @@ class TestLedgerMaintenance:
 
     def test_writes_against_unknown_finding_are_reported(self, ledger):
         assert "No finding" in ledger.adjudicate_finding(REPO, 9999, "exploitable", "")
-        assert "No finding" in ledger.store_reproduction_attempt(
-            REPO, 9999, "m", "", "reproduced", ""
-        )
+        assert "No finding" in _reproduce(ledger, 9999)
 
 
 class TestDurability:
@@ -640,6 +860,50 @@ class TestDurability:
         reopened = FindingLedgerBackend(str(state_dir))
 
         assert reopened.get_finding(finding_id)["title"] == "Path traversal in file download"
+
+    def test_a_ledger_from_before_per_version_reproduction_is_migrated(self, tmp_path):
+        """Opening an older ledger adds the new columns instead of failing on them."""
+        state_dir = tmp_path / "ledger"
+        state_dir.mkdir()
+        engine = create_engine(f"sqlite:///{state_dir / 'finding_ledger.db'}")
+        Base.metadata.create_all(engine, tables=[Finding.__table__, ContestVerdict.__table__])
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE reproduction_attempt (id INTEGER NOT NULL PRIMARY KEY, "
+                    "finding_id INTEGER REFERENCES finding (id) ON DELETE CASCADE, "
+                    "repo VARCHAR NOT NULL, model VARCHAR NOT NULL, harness TEXT NOT NULL, "
+                    "outcome VARCHAR NOT NULL, observed TEXT NOT NULL, "
+                    "created_at DATETIME NOT NULL)"
+                )
+            )
+        engine.dispose()
+        old = FindingLedgerBackend.__new__(FindingLedgerBackend)
+        old.engine = create_engine(f"sqlite:///{state_dir / 'finding_ledger.db'}")
+        finding_id = _add_finding(old)
+        with old.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO reproduction_attempt (finding_id, repo, model, harness, "
+                    "outcome, observed, created_at) VALUES "
+                    "(:f, :r, 'm', 'curl ...', 'reproduced', 'marker seen', '2026-01-01')"
+                ),
+                {"f": finding_id, "r": REPO},
+            )
+        old.engine.dispose()
+
+        ledger = FindingLedgerBackend(str(state_dir))
+        try:
+            finding = ledger.get_finding(finding_id)
+            attempt = finding["reproduction_attempts"][0]
+            assert attempt["target"] == "audited_commit"
+            assert attempt["notes"] == ""
+            assert attempt["demonstrated_effects"] == []
+            assert finding["reproduction_results"]["audited_commit"]["result"] == "reproduced"
+            _reproduce(ledger, finding_id, outcome="inconclusive", notes="rerun")
+            assert len(ledger.get_finding(finding_id)["reproduction_attempts"]) == 2
+        finally:
+            ledger.dispose()
 
     def test_concurrent_backends_over_one_dir_all_start(self, tmp_path):
         """Every branch of a fanned-out task opens the ledger at the same time.
@@ -680,6 +944,15 @@ class TestServerWiring:
             "get_ledger_summary",
             "clear_findings_for_repo",
         }
+
+    @pytest.mark.asyncio
+    async def test_no_write_tool_lets_a_model_set_state_or_version(self):
+        """State and version refs are derived by the ledger; no tool takes them as input."""
+        for tool in await mcp.list_tools():
+            params = set((tool.parameters or {}).get("properties", {}))
+            if tool.name != "get_findings":
+                assert "state" not in params, tool.name
+            assert "version_ref" not in params, tool.name
 
 
 class TestRepoNormalization:

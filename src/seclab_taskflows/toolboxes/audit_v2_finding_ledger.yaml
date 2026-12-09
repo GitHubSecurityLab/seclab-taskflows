@@ -23,7 +23,7 @@ server_prompt: |
   Each finding moves through an explicit lifecycle:
 
       candidate --(adversarial contest)--> confirmed | rejected
-      confirmed --(dynamic reproduction)--> reproduced
+      confirmed --(dynamic reproduction at the audited commit)--> reproduced
       candidate --(deduplication)--> duplicate
 
   You cannot set a finding's state directly. The ledger derives it:
@@ -34,8 +34,12 @@ server_prompt: |
     `rejected`. When it confirms, it also records the preconditions the finding
     is reachable under: `required_access`, `required_config`,
     `default_reachable` and `cwe`.
-  - `store_reproduction_attempt` with outcome `reproduced` only promotes a
-    finding that is already `confirmed`.
+  - `store_reproduction_attempt` records an attempt against one version of the
+    target, `audited_commit` or `latest_release`; the ledger fills in the
+    commit or tag. Outcome `reproduced` only promotes a finding that is
+    already `confirmed`, and only at the audited commit. It must list the
+    effects the attempt demonstrated, each with an excerpt quoted verbatim
+    from `observed`; an effect the captured output does not show is refused.
   - `merge_duplicate_finding` folds one candidate into another and carries its
     `proposed_by` labels across, so the surviving finding records every model
     that independently proposed it.
