@@ -12,6 +12,7 @@ server_params:
     GH_TOKEN: "{{ env('GH_TOKEN') }}"
     LOCAL_GH_DIR: "{{ env('DATA_DIR') }}"
     FINDING_LEDGER_DIR: "{{ env('DATA_DIR') }}"
+    REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
     LOG_DIR: "{{ env('LOG_DIR') }}"
 
 server_prompt: |

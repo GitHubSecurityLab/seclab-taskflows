@@ -55,6 +55,8 @@ from .finding_ledger_models import (
     STATE_REPRODUCED,
     TARGET_AUDITED_COMMIT,
     TARGET_LATEST_RELEASE,
+    PUBLIC_BASIS_ADJUDICATOR,
+    PUBLIC_BASIS_CWE_AND_LOCATION,
     UPSTREAM_STATUSES,
     Base,
     ContestVerdict,
@@ -66,6 +68,8 @@ from .finding_ledger_models import (
     UpstreamContext,
 )
 from ..utils import normalizes_repo, process_repo
+from .repo_survey_models import SURVEY_DB_FILENAME, SecurityStatement, security_statement_to_dict
+from .repo_survey_models import Base as SurveyBase
 from .schema_init import open_state_engine
 
 logging.basicConfig(
@@ -76,6 +80,8 @@ logging.basicConfig(
 )
 
 MEMORY = mcp_data_dir("seclab-taskflows", "finding_ledger", "FINDING_LEDGER_DIR")
+# The survey store, read to check references to the project's security statements.
+SURVEY = mcp_data_dir("seclab-taskflows", "repo_survey", "REPO_SURVEY_DIR")
 
 
 def _merge_labels(*label_groups) -> str:
@@ -143,6 +149,8 @@ def finding_to_dict(f):
         "default_reachable": f.default_reachable,
         "cwe": cwe,
         "disposition_reason": f.disposition_reason,
+        "already_public": _json_list(f.already_public),
+        "documented_by_design": _json_list(f.documented_by_design),
         "duplicate_of": f.duplicate_of,
     }
 
@@ -239,6 +247,111 @@ def _unique(values) -> list[str]:
         if value not in seen:
             seen.append(value)
     return seen
+
+
+_LINE_SUFFIX = re.compile(r"(:\d+)+(-\d+)?$")
+
+
+def _finding_paths(finding) -> list[str]:
+    """Paths specific enough to identify this finding's code in an advisory's text.
+
+    Each location contributes its full path and every suffix of at least two
+    components, so an advisory that writes ``api/files.py`` matches a finding
+    at ``src/api/files.py``. A bare file name is never used on its own: names
+    like ``index.js`` or ``utils.py`` say nothing about which code is meant.
+    """
+    paths = []
+    for location in _json_list(finding.locations):
+        parts = [p for p in _LINE_SUFFIX.sub("", str(location)).strip().split("/") if p and p != "."]
+        paths.extend("/".join(parts[i:]) for i in range(len(parts) - 1))
+    component = (finding.component or "").strip().strip("/")
+    if "/" in component:
+        paths.append(component)
+    return _unique(paths)
+
+
+def _mentions(text: str, needle: str) -> bool:
+    return re.search(rf"(?<![\w./-]){re.escape(needle)}(?![\w-])", text) is not None
+
+
+def match_advisory(finding, advisory) -> str:
+    """What ties *finding* to *advisory*, or "" if nothing does.
+
+    Deliberately conservative: the two must share a CWE, and the advisory has
+    to name one of the finding's paths or the finding has to name one of the
+    advisory's vulnerable functions. A shared CWE alone says only that the
+    bugs are of the same kind. Anything this misses is left to the
+    adjudicator, who can link a listed advisory explicitly.
+    """
+    shared = sorted(set(_json_list(finding.cwe)) & set(_json_list(advisory.cwes)))
+    if not shared:
+        return ""
+    cwes = ", ".join(shared)
+    advisory_text = f"{advisory.summary}\n{advisory.description}"
+    for path in _finding_paths(finding):
+        if _mentions(advisory_text, path):
+            return f"{cwes} and path {path}"
+    finding_text = "\n".join(
+        [finding.source, finding.sink, finding.flow, finding.hypothesis]
+        + [str(location) for location in _json_list(finding.locations)]
+    )
+    for function in _json_list(advisory.vulnerable_functions):
+        names = [function]
+        last = str(function).rsplit(".", 1)[-1]
+        if last != function and len(last) >= 6:
+            names.append(last)
+        for name in names:
+            if re.search(rf"(?<![\w.]){re.escape(name)}(?!\w)", finding_text):
+                return f"{cwes} and function {function}"
+    return ""
+
+
+def _public_entry(advisory, basis, matched_on) -> dict:
+    return {
+        "advisory_id": advisory.advisory_id,
+        "cve_id": advisory.cve_id,
+        "url": advisory.url,
+        "basis": basis,
+        "matched_on": matched_on,
+    }
+
+
+def _rematch(finding, advisories) -> None:
+    """Recompute the ledger's own matches, keeping links the adjudicator made."""
+    entries = [
+        e for e in _json_list(finding.already_public) if e.get("basis") == PUBLIC_BASIS_ADJUDICATOR
+    ]
+    linked = {e.get("advisory_id") for e in entries}
+    for advisory in advisories:
+        if advisory.advisory_id in linked:
+            continue
+        matched = match_advisory(finding, advisory)
+        if matched:
+            entries.append(_public_entry(advisory, PUBLIC_BASIS_CWE_AND_LOCATION, matched))
+    finding.already_public = json.dumps(entries)
+
+
+def _references(values, name: str) -> list[str]:
+    """Normalise a model-supplied list of ids, accepting a bare string for one."""
+    if values is None:
+        return []
+    if isinstance(values, (str, int)):
+        values = [values]
+    if not isinstance(values, list):
+        msg = f"{name} must be a list of ids"
+        raise InvalidLedgerValueError(msg)
+    return _unique(str(v).strip() for v in values if str(v).strip())
+
+
+def _statement_ids(values) -> list[int]:
+    ids = []
+    for value in _references(values, "documented_by_design"):
+        try:
+            ids.append(int(value.lstrip("#")))
+        except ValueError:
+            msg = f"documented_by_design takes statement_id integers, got {value!r}"
+            raise InvalidLedgerValueError(msg) from None
+    return _unique(ids)
 
 
 def _unattempted_reason(target, versions) -> str:
@@ -422,8 +535,11 @@ class FindingLedgerBackend:
     findings, and then have nothing to show at the end.
     """
 
-    def __init__(self, state_dir: str):
+    def __init__(self, state_dir: str, survey_dir: str | None = None):
         self.state_dir = state_dir
+        # Opened on first use: only a documented-by-design reference needs it.
+        self.survey_dir = survey_dir or state_dir
+        self._survey_engine = None
         self.engine = open_state_engine(
             state_dir,
             "finding_ledger.db",
@@ -441,6 +557,8 @@ class FindingLedgerBackend:
             # recorded before per-version reproduction all ran against the
             # audited tree, so that is what their target defaults to.
             columns=[
+                ("finding", "already_public", "TEXT NOT NULL DEFAULT '[]'"),
+                ("finding", "documented_by_design", "TEXT NOT NULL DEFAULT '[]'"),
                 ("reproduction_attempt", "notes", "TEXT NOT NULL DEFAULT ''"),
                 (
                     "reproduction_attempt",
@@ -459,6 +577,27 @@ class FindingLedgerBackend:
         be removed, which on Windows fails while any handle is still open.
         """
         self.engine.dispose()
+        if self._survey_engine is not None:
+            self._survey_engine.dispose()
+
+    def _survey_statements(self, repo, ids=None) -> dict:
+        """The repo's survey security statements, keyed by id. Read-only."""
+        if self._survey_engine is None:
+            self._survey_engine = open_state_engine(
+                self.survey_dir, SURVEY_DB_FILENAME, SurveyBase, [SecurityStatement.__table__]
+            )
+        with Session(self._survey_engine) as session:
+            query = session.query(SecurityStatement).filter(SecurityStatement.repo == repo)
+            if ids is not None:
+                query = query.filter(SecurityStatement.id.in_(list(ids)))
+            return {
+                s.id: security_statement_to_dict(s)
+                for s in query.order_by(SecurityStatement.id).all()
+            }
+
+    @normalizes_repo
+    def get_security_statements(self, repo):
+        return list(self._survey_statements(repo).values())
 
     # -- writes ------------------------------------------------------------
 
@@ -594,6 +733,8 @@ class FindingLedgerBackend:
         required_config="",
         default_reachable="",
         cwe=None,
+        matches_advisory=None,
+        documented_by_design=None,
     ):
         """Resolve a contested finding. This is the only path to ``confirmed``.
 
@@ -610,8 +751,25 @@ class FindingLedgerBackend:
         genuinely does not settle it. They are only meaningful for a finding
         that survived, so they are stored when the position is ``exploitable``
         and left alone otherwise.
+
+        Two kinds of reference are accepted, and only to records that code
+        wrote: ``matches_advisory`` names advisories from the recorded upstream
+        context that describe the same bug, and ``documented_by_design`` names
+        survey security statements the decision rests on. An id that is not
+        recorded for this repo refuses the whole adjudication, so a model
+        cannot cite a source that does not exist. A reference to documentation
+        backs a rejection or a narrowed confirmation; ``uncertain`` cannot rest
+        on one. Each adjudication replaces the references the previous one made.
         """
         position = _require(position, CONTEST_POSITIONS, "position")
+        advisory_refs = _references(matches_advisory, "matches_advisory")
+        statement_refs = _statement_ids(documented_by_design)
+        if statement_refs and position not in (POSITION_EXPLOITABLE, POSITION_NOT_EXPLOITABLE):
+            return (
+                f"Finding {finding_id} was not adjudicated: documented_by_design backs a "
+                f"rejection or a narrowed confirmation, so it needs position "
+                f"{POSITION_NOT_EXPLOITABLE!r} or {POSITION_EXPLOITABLE!r}, not {position!r}."
+            )
         if required_access:
             required_access = _require(required_access, REQUIRED_ACCESS, "required_access")
         if default_reachable:
@@ -658,6 +816,34 @@ class FindingLedgerBackend:
                     f"{', '.join(DEFAULT_REACHABILITY)}). Use `unknown` for either one "
                     f"if the code genuinely does not settle it."
                 )
+            advisories = (
+                session.query(UpstreamAdvisory)
+                .filter_by(repo=repo)
+                .order_by(UpstreamAdvisory.id)
+                .all()
+            )
+            listed = {}
+            for advisory in advisories:
+                listed[advisory.advisory_id.upper()] = advisory
+                if advisory.cve_id:
+                    listed[advisory.cve_id.upper()] = advisory
+            unknown = [ref for ref in advisory_refs if ref.upper() not in listed]
+            if unknown:
+                return (
+                    f"Finding {finding_id} was not adjudicated: {', '.join(unknown)} "
+                    f"{'is' if len(unknown) == 1 else 'are'} not among the upstream "
+                    f"advisories recorded for {repo}. Call `get_upstream_context` and use "
+                    f"an advisory_id or cve_id from its list, or leave matches_advisory empty."
+                )
+            statements = self._survey_statements(repo, statement_refs) if statement_refs else {}
+            missing = [str(i) for i in statement_refs if i not in statements]
+            if missing:
+                return (
+                    f"Finding {finding_id} was not adjudicated: security statement "
+                    f"{', '.join(missing)} is not recorded for {repo}. Call "
+                    f"`get_security_statements` and use a statement_id from its list, or "
+                    f"leave documented_by_design empty."
+                )
             if position == POSITION_EXPLOITABLE:
                 finding.state = STATE_CONFIRMED
                 finding.required_access = required_access
@@ -669,6 +855,27 @@ class FindingLedgerBackend:
             else:
                 finding.state = STATE_CANDIDATE
             finding.disposition_reason = rationale or ""
+            finding.documented_by_design = json.dumps(
+                [
+                    {
+                        "statement_id": statements[i]["statement_id"],
+                        "path": statements[i]["path"],
+                        "heading": statements[i]["heading"],
+                        "start_line": statements[i]["start_line"],
+                        "end_line": statements[i]["end_line"],
+                        "excerpt": statements[i]["text"],
+                    }
+                    for i in statement_refs
+                ]
+            )
+            linked = _unique(listed[ref.upper()] for ref in advisory_refs)
+            finding.already_public = json.dumps(
+                [
+                    _public_entry(a, PUBLIC_BASIS_ADJUDICATOR, "linked by the adjudicator")
+                    for a in linked
+                ]
+            )
+            _rematch(finding, advisories)
             session.add(
                 ContestVerdict(
                     finding_id=finding_id,
@@ -680,7 +887,15 @@ class FindingLedgerBackend:
                 )
             )
             session.commit()
-            return f"Finding {finding_id} adjudicated {position}; state is now {finding.state}"
+            message = f"Finding {finding_id} adjudicated {position}; state is now {finding.state}"
+            public = _json_list(finding.already_public)
+            if public:
+                message += "; already public: " + ", ".join(e["advisory_id"] for e in public)
+            if statement_refs:
+                message += "; documented by design: statement " + ", ".join(
+                    str(i) for i in statement_refs
+                )
+            return message
 
     @normalizes_repo
     def merge_duplicate_finding(self, repo, duplicate_id, canonical_id):
@@ -900,6 +1115,10 @@ class FindingLedgerBackend:
                         published_at=advisory.get("published_at") or "",
                     )
                 )
+            session.flush()
+            stored = session.query(UpstreamAdvisory).filter_by(repo=repo).all()
+            for finding in session.query(Finding).filter_by(repo=repo):
+                _rematch(finding, stored)
             session.commit()
         return self.get_upstream_context(repo)
 
@@ -1035,7 +1254,7 @@ class FindingLedgerBackend:
         return {"repo": repo.lower(), "total": len(findings), "by_state": counts}
 
 
-backend = FindingLedgerBackend(MEMORY)
+backend = FindingLedgerBackend(MEMORY, SURVEY)
 
 mcp = FastMCP("FindingLedger")
 
@@ -1193,6 +1412,25 @@ def adjudicate_finding(
         description="One to three CWE ids, most specific first, e.g. ['CWE-78']",
         default_factory=list,
     ),
+    matches_advisory: list[str] = Field(
+        description=(
+            "Advisories from `get_upstream_context` that describe this same bug, by "
+            "advisory_id or cve_id. Records the finding as already public; it does not "
+            "change the position, which you decide on the merits. An id that is not in "
+            "the recorded list is refused."
+        ),
+        default_factory=list,
+    ),
+    documented_by_design: list[int] = Field(
+        description=(
+            "statement_id values from `get_security_statements` that this decision "
+            "rests on, when the project documents the behaviour as intended or outside "
+            "its threat model. Allowed when position is not_exploitable (rejected on "
+            "that basis) or exploitable (narrowed by it). An id that is not recorded "
+            "is refused."
+        ),
+        default_factory=list,
+    ),
 ):
     """Resolve a contested finding. This is the only way a finding becomes confirmed.
 
@@ -1212,6 +1450,8 @@ def adjudicate_finding(
             required_config,
             default_reachable,
             cwe,
+            matches_advisory,
+            documented_by_design,
         )
     except InvalidLedgerValueError as exc:
         return f"Error: {exc}"
@@ -1306,11 +1546,27 @@ def get_upstream_context(
 
     Lists the published advisories for the repository and its packages, and
     its latest release. Recorded by code during the survey; read-only here.
+    An advisory id from this list is what `adjudicate_finding` accepts in
+    `matches_advisory`.
     """
     result = backend.get_upstream_context(process_repo(owner, repo))
     if result is None:
         return "No upstream context is recorded for this repo; the survey records it."
     return json.dumps(result)
+
+
+@mcp.tool()
+def get_security_statements(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+):
+    """Get the project's own statements about its security, read from its files by code.
+
+    Each has a statement_id, the file path, heading and line range, and the
+    exact text. Cite one by its statement_id; `adjudicate_finding` accepts
+    those ids in `documented_by_design`. Read-only.
+    """
+    return json.dumps(backend.get_security_statements(process_repo(owner, repo)))
 
 
 @mcp.tool()

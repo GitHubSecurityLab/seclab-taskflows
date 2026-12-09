@@ -10,6 +10,7 @@ server_params:
   args: ["-m", "seclab_taskflows.mcp_servers.audit_v2.finding_ledger"]
   env:
     FINDING_LEDGER_DIR: "{{ env('DATA_DIR') }}"
+    REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
     LOG_DIR: "{{ env('LOG_DIR') }}"
 
 server_prompt: |
@@ -40,6 +41,14 @@ server_prompt: |
     already `confirmed`, and only at the audited commit. It must list the
     effects the attempt demonstrated, each with an excerpt quoted verbatim
     from `observed`; an effect the captured output does not show is refused.
+  - `adjudicate_finding` also accepts two kinds of reference, each checked
+    against records that code wrote. `matches_advisory` names advisories from
+    `get_upstream_context` that describe the same bug; the finding is then
+    recorded as `already_public`. `documented_by_design` names statements from
+    `get_security_statements` that the decision rests on; their text is copied
+    onto the finding. An id that is not recorded is refused. The ledger also
+    marks a finding `already_public` itself when a recorded advisory shares
+    its CWE and names one of its paths or functions.
   - `merge_duplicate_finding` folds one candidate into another and carries its
     `proposed_by` labels across, so the surviving finding records every model
     that independently proposed it.

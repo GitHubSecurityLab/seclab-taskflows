@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
 
 from seclab_taskflow_agent.available_tools import AvailableTools
 from seclab_taskflow_agent.models import ToolboxDocument
@@ -21,6 +22,7 @@ from seclab_taskflows.mcp_servers.audit_v2.finding_ledger import (
     InvalidLedgerValueError,
     mcp,
 )
+from seclab_taskflows.mcp_servers.audit_v2.repo_survey import RepoSurveyBackend
 from seclab_taskflows.mcp_servers.audit_v2.finding_ledger_models import (
     Base,
     ContestVerdict,
@@ -655,6 +657,204 @@ class TestUpstreamContext:
             ledger.record_upstream_context(REPO, "mostly", "", [], None, [])
 
 
+class TestAlreadyPublic:
+    """Only the ledger marks a finding already public, from recorded advisories."""
+
+    def _confirmed(self, ledger, cwe=("CWE-22",), **finding):
+        finding_id = _contested_finding(ledger, **finding)
+        _confirm(ledger, finding_id, "reachable", cwe=list(cwe))
+        return finding_id
+
+    def test_a_shared_cwe_and_a_named_path_mark_a_confirmed_finding(self, ledger):
+        ledger.record_upstream_context(REPO, "complete", "", [], None, [ADVISORY])
+        finding_id = self._confirmed(ledger)
+
+        (entry,) = ledger.get_finding(finding_id)["already_public"]
+        assert entry["advisory_id"] == "GHSA-aaaa-aaaa-0001"
+        assert entry["url"] == ADVISORY["url"]
+        assert entry["basis"] == "cwe_and_location"
+        assert "api/files.py" in entry["matched_on"]
+
+    def test_advisories_recorded_later_are_matched_against_existing_findings(self, ledger):
+        finding_id = self._confirmed(ledger)
+        assert ledger.get_finding(finding_id)["already_public"] == []
+
+        ledger.record_upstream_context(REPO, "complete", "", [], None, [ADVISORY])
+
+        assert len(ledger.get_finding(finding_id)["already_public"]) == 1
+
+    @pytest.mark.parametrize(
+        ("cwe", "advisory"),
+        [
+            pytest.param(("CWE-79",), ADVISORY, id="different-cwe"),
+            pytest.param(
+                ("CWE-22",),
+                {**ADVISORY, "description": "A path traversal in the download handler."},
+                id="same-cwe-but-no-path-or-function",
+            ),
+            pytest.param(
+                ("CWE-22",),
+                {**ADVISORY, "description": "Fixed in files.py."},
+                id="bare-file-name-is-not-enough",
+            ),
+        ],
+    )
+    def test_a_weak_resemblance_is_not_a_match(self, ledger, cwe, advisory):
+        ledger.record_upstream_context(REPO, "complete", "", [], None, [advisory])
+        finding_id = self._confirmed(ledger, cwe=cwe)
+        assert ledger.get_finding(finding_id)["already_public"] == []
+
+    @pytest.mark.parametrize(("sink", "matches"), [("open_download(name)", True), ("open()", False)])
+    def test_a_vulnerable_function_named_by_the_finding_is_a_match(self, ledger, sink, matches):
+        advisory = {
+            **ADVISORY,
+            "description": "Traversal in the download handler.",
+            "vulnerable_functions": ["acme_widget.files.open_download"],
+        }
+        ledger.record_upstream_context(REPO, "complete", "", [], None, [advisory])
+        finding_id = _add_finding(ledger)
+        with Session(ledger.engine) as session:
+            session.get(Finding, finding_id).sink = sink
+            session.commit()
+        _confirm(ledger, _contest(ledger, finding_id), "reachable", cwe=["CWE-22"])
+
+        public = ledger.get_finding(finding_id)["already_public"]
+        assert bool(public) is matches
+        if matches:
+            assert "open_download" in public[0]["matched_on"]
+
+    @pytest.mark.parametrize("ref", ["ghsa-aaaa-aaaa-0001", "CVE-2026-0001"])
+    def test_the_adjudicator_can_link_a_recorded_advisory(self, ledger, ref):
+        unrelated = {**ADVISORY, "description": "Traversal in the download handler."}
+        ledger.record_upstream_context(REPO, "complete", "", [], None, [unrelated])
+        finding_id = _contested_finding(ledger)
+
+        message = _confirm(ledger, finding_id, "reachable", matches_advisory=[ref])
+
+        finding = ledger.get_finding(finding_id)
+        assert finding["state"] == STATE_CONFIRMED
+        assert "already public: GHSA-aaaa-aaaa-0001" in message
+        (entry,) = finding["already_public"]
+        assert entry["basis"] == "adjudicator"
+        assert entry["cve_id"] == "CVE-2026-0001"
+
+    @pytest.mark.parametrize("recorded", [[ADVISORY], None])
+    def test_an_unlisted_advisory_refuses_the_adjudication(self, ledger, recorded):
+        if recorded is not None:
+            ledger.record_upstream_context(REPO, "complete", "", [], None, recorded)
+        finding_id = _contested_finding(ledger)
+
+        message = _confirm(ledger, finding_id, "reachable", matches_advisory=["GHSA-zzzz-zzzz-9999"])
+
+        finding = ledger.get_finding(finding_id)
+        assert "not among the upstream advisories" in message
+        assert finding["state"] == STATE_CANDIDATE
+        assert finding["already_public"] == []
+        assert [v["role"] for v in finding["verdicts"]] == ["prosecution", "defense"]
+
+
+class TestDocumentedByDesign:
+    """A by-design decision cites a statement code read from the project's files."""
+
+    @pytest.fixture
+    def statements(self, ledger):
+        survey = RepoSurveyBackend(ledger.survey_dir)
+        try:
+            stored = survey.record_security_statements(
+                REPO,
+                [
+                    {
+                        "path": "SECURITY.md",
+                        "source": "security_policy",
+                        "heading": "Threat model",
+                        "start_line": 7,
+                        "end_line": 9,
+                        "text": "## Threat model\n\nTemplates are trusted input.",
+                    }
+                ],
+            )
+            survey.record_security_statements(
+                "acme/other",
+                [
+                    {
+                        "path": "SECURITY.md",
+                        "source": "security_policy",
+                        "heading": "Scope",
+                        "start_line": 1,
+                        "end_line": 2,
+                        "text": "# Scope\nAnother project.",
+                    }
+                ],
+            )
+            other = survey.get_security_statements("acme/other")
+            yield stored[0]["statement_id"], other[0]["statement_id"]
+        finally:
+            survey.dispose()
+
+    def test_a_rejection_records_the_quoted_statement(self, ledger, statements):
+        statement_id, _ = statements
+        finding_id = _contested_finding(ledger)
+
+        message = ledger.adjudicate_finding(
+            REPO, finding_id, "not_exploitable", "documented as trusted input",
+            documented_by_design=[statement_id],
+        )
+
+        finding = ledger.get_finding(finding_id)
+        assert finding["state"] == STATE_REJECTED
+        assert "documented by design" in message
+        assert finding["documented_by_design"] == [
+            {
+                "statement_id": statement_id,
+                "path": "SECURITY.md",
+                "heading": "Threat model",
+                "start_line": 7,
+                "end_line": 9,
+                "excerpt": "## Threat model\n\nTemplates are trusted input.",
+            }
+        ]
+        assert ledger.get_security_statements(REPO)[0]["statement_id"] == statement_id
+
+    def test_a_confirmation_can_be_narrowed_by_a_statement(self, ledger, statements):
+        statement_id, _ = statements
+        finding_id = _contested_finding(ledger)
+        _confirm(ledger, finding_id, "only with untrusted templates", documented_by_design=[statement_id])
+        finding = ledger.get_finding(finding_id)
+        assert finding["state"] == STATE_CONFIRMED
+        assert finding["documented_by_design"][0]["statement_id"] == statement_id
+
+    @pytest.mark.parametrize("which", ["unknown", "other-repo"])
+    def test_a_statement_not_recorded_for_the_repo_refuses_the_adjudication(
+        self, ledger, statements, which
+    ):
+        ref = 9999 if which == "unknown" else statements[1]
+        finding_id = _contested_finding(ledger)
+
+        message = ledger.adjudicate_finding(
+            REPO, finding_id, "not_exploitable", "by design", documented_by_design=[ref]
+        )
+
+        finding = ledger.get_finding(finding_id)
+        assert "is not recorded for" in message
+        assert finding["state"] == STATE_CANDIDATE
+        assert finding["documented_by_design"] == []
+
+    def test_an_uncertain_verdict_cannot_rest_on_documentation(self, ledger, statements):
+        finding_id = _contested_finding(ledger)
+        message = ledger.adjudicate_finding(
+            REPO, finding_id, "uncertain", "maybe", documented_by_design=[statements[0]]
+        )
+        assert "was not adjudicated" in message
+        assert ledger.get_finding(finding_id)["documented_by_design"] == []
+
+    def test_a_non_numeric_reference_is_rejected(self, ledger):
+        finding_id = _contested_finding(ledger)
+        with pytest.raises(InvalidLedgerValueError):
+            ledger.adjudicate_finding(
+                REPO, finding_id, "not_exploitable", "x", documented_by_design=["SECURITY.md"]
+            )
+
+
 class TestAttribution:
     def test_attribution_records_the_proposing_model(self, ledger):
         finding_id = _add_finding(ledger, proposed_by="")
@@ -902,6 +1102,8 @@ class TestDurability:
         engine = create_engine(f"sqlite:///{state_dir / 'finding_ledger.db'}")
         Base.metadata.create_all(engine, tables=[Finding.__table__, ContestVerdict.__table__])
         with engine.begin() as conn:
+            for column in ("already_public", "documented_by_design"):
+                conn.execute(text(f"ALTER TABLE finding DROP COLUMN {column}"))
             conn.execute(
                 text(
                     "CREATE TABLE reproduction_attempt (id INTEGER NOT NULL PRIMARY KEY, "
@@ -914,7 +1116,18 @@ class TestDurability:
         engine.dispose()
         old = FindingLedgerBackend.__new__(FindingLedgerBackend)
         old.engine = create_engine(f"sqlite:///{state_dir / 'finding_ledger.db'}")
-        finding_id = _add_finding(old)
+        with old.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO finding (repo, component, title, vuln_class, language, source, "
+                    "sink, flow, locations, hypothesis, proposed_by, state, required_access, "
+                    "required_config, default_reachable, cwe, disposition_reason, created_at) "
+                    "VALUES (:r, 'src/api', 't', 'path traversal', 'python', '', '', '', '[]', "
+                    "'', '', 'candidate', '', '', '', '[]', '', '2026-01-01')"
+                ),
+                {"r": REPO},
+            )
+            finding_id = conn.execute(text("SELECT max(id) FROM finding")).scalar()
         with old.engine.begin() as conn:
             conn.execute(
                 text(
@@ -929,6 +1142,8 @@ class TestDurability:
         ledger = FindingLedgerBackend(str(state_dir))
         try:
             finding = ledger.get_finding(finding_id)
+            assert finding["already_public"] == []
+            assert finding["documented_by_design"] == []
             attempt = finding["reproduction_attempts"][0]
             assert attempt["target"] == "audited_commit"
             assert attempt["notes"] == ""
@@ -976,6 +1191,7 @@ class TestServerWiring:
             "merge_duplicate_finding",
             "store_reproduction_attempt",
             "get_upstream_context",
+            "get_security_statements",
             "get_ledger_summary",
             "clear_findings_for_repo",
         }

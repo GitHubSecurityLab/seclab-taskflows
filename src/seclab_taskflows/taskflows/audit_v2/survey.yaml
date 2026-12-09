@@ -91,6 +91,7 @@ taskflow:
         AUDIT_V2_REPO: "{{ globals.repo }}"
         AUDIT_V2_SOURCE_DIR: "{{ env('CONTAINER_WORKSPACE', required=False) or env('DATA_DIR') ~ '/repo_under_test' }}"
         FINDING_LEDGER_DIR: "{{ env('DATA_DIR') }}"
+        REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
         LOCAL_GH_DIR: "{{ env('DATA_DIR') }}"
       run: |
         python -m seclab_taskflows.mcp_servers.audit_v2.upstream_context "$AUDIT_V2_REPO"

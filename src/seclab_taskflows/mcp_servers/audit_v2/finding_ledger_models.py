@@ -158,6 +158,13 @@ ADVISORY_SOURCE_REPOSITORY = "repository"
 ADVISORY_SOURCE_GLOBAL = "global"
 ADVISORY_SOURCES = (ADVISORY_SOURCE_REPOSITORY, ADVISORY_SOURCE_GLOBAL)
 
+# Why a finding is recorded as already public. `cwe_and_location` is the
+# ledger's own match: a recorded advisory shares a CWE with the finding and
+# names one of its paths or functions. `adjudicator` is a link the adjudicator
+# made to an advisory id the ledger checked was in the recorded list.
+PUBLIC_BASIS_CWE_AND_LOCATION = "cwe_and_location"
+PUBLIC_BASIS_ADJUDICATOR = "adjudicator"
+
 
 class Finding(Base):
     """A single candidate or confirmed vulnerability in a repository."""
@@ -190,6 +197,15 @@ class Finding(Base):
     # JSON-encoded list of "CWE-nnn" strings, most specific first.
     cwe: Mapped[str] = mapped_column(Text, default="[]")
     disposition_reason: Mapped[str] = mapped_column(Text, default="")
+    # Advisories that already cover this finding, as a JSON list of
+    # {"advisory_id", "cve_id", "url", "basis", "matched_on"}. Only the ledger
+    # writes it, from the recorded upstream advisories.
+    already_public: Mapped[str] = mapped_column(Text, default="[]")
+    # The project's own security statements the adjudication rests on, as a
+    # JSON list of {"statement_id", "path", "heading", "start_line",
+    # "end_line", "excerpt"}, copied from the survey store when the
+    # adjudicator's reference was checked.
+    documented_by_design: Mapped[str] = mapped_column(Text, default="[]")
     # Set when this finding was folded into another as a duplicate.
     duplicate_of: Mapped[int | None] = mapped_column(Integer, default=None, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
