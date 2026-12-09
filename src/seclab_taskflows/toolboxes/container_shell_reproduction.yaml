@@ -14,6 +14,10 @@ server_params:
     # Same checkout the survey and hunt stages read, mounted read-write because
     # reproduction has to build and run the target rather than just read it.
     CONTAINER_WORKSPACE: "{{ env('CONTAINER_WORKSPACE', required=False) or env('DATA_DIR') ~ '/repo_under_test' }}"
+    # Pinned rather than read from the environment: an operator who sets
+    # CONTAINER_WORKSPACE_MOUNT_MODE=ro for the read-only toolboxes must not
+    # leave this stage unable to build the target.
+    CONTAINER_WORKSPACE_MOUNT_MODE: "rw"
     CONTAINER_TIMEOUT: "{{ env('CONTAINER_TIMEOUT', '300') }}"
     CONTAINER_PERSIST: "{{ env('CONTAINER_PERSIST', 'true') }}"
     CONTAINER_PERSIST_KEY: "{{ env('CONTAINER_PERSIST_KEY', required=False) }}"

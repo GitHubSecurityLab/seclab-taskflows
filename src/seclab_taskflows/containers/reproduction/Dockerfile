@@ -9,7 +9,8 @@
 # operator opts into egress explicitly when a target needs to fetch its own
 # dependencies.
 
-FROM ghcr.io/githubsecuritylab/seclab-shell-base:latest
+ARG BASE_IMAGE=ghcr.io/githubsecuritylab/seclab-shell-base:latest
+FROM ${BASE_IMAGE}
 # `ltrace` is deliberately absent: it has no arm64 package on bookworm, which
 # would make this image build on CI but not on Apple Silicon. strace covers it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
