@@ -65,6 +65,7 @@ _FINDING = {
     "state": "confirmed",
     "required_access": "unauthenticated",
     "default_reachable": "no",
+    "user_interaction": "required",
     "proposed_by": "hunt_gpt",
     "sink": "open()",
     "cwe": ["CWE-22"],

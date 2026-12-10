@@ -83,6 +83,7 @@ taskflow:
             vuln_class: {type: string}
             required_access: {type: string}
             required_config: {type: string}
+            user_interaction: {type: string}
             cluster_id: {type: [integer, "null"]}
             cluster_role: {type: string}
             reproduce_separately: {type: boolean}
@@ -130,8 +131,12 @@ taskflow:
 
         required access: {{ result.required_access | default('unknown') }}
         required config: {{ result.required_config | default('') | default('none recorded', true) }}
+        user interaction: {{ result.user_interaction | default('unknown', true) }}
 
-        Stand the target up in that configuration. If a setting is named above,
+        Stand the target up in that configuration. If the path needs a
+        victim's action, perform that action yourself inside the container,
+        as the victim would (open the file, load the page, run the command),
+        and say in `notes` that you did. If a setting is named above,
         set it before you try the path, otherwise a failure here means nothing:
         you will have shown that the default build is safe, which nobody
         disputed. If you find the path needs configuration that is not recorded
@@ -259,7 +264,8 @@ taskflow:
         Use the same method as at the audited commit: the same preconditions
         (required access {{ result.required_access | default('unknown') }},
         required config
-        {{ result.required_config | default('') | default('none recorded', true) }}),
+        {{ result.required_config | default('') | default('none recorded', true) }},
+        user interaction {{ result.user_interaction | default('unknown', true) }}),
         a control run first, then a fresh neutral marker.
 
         Then call `store_reproduction_attempt` for finding

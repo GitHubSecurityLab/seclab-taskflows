@@ -194,8 +194,8 @@ taskflow:
         which argument prevailed and on which point.
 
         If your position is `exploitable`, you must also record the
-        preconditions — `required_access`, `required_config`,
-        `default_reachable` — and the `cwe` ids. The ledger will refuse to
+        preconditions (`required_access`, `required_config`,
+        `default_reachable` and `user_interaction`) and the `cwe` ids. The ledger will refuse to
         confirm the finding without them. Those are what the finding is scoped
         by downstream, so derive them from the code you just read rather than
         from what this vulnerability class usually implies.
@@ -254,6 +254,7 @@ taskflow:
             cwe: {type: array, items: {type: string}}
             required_access: {type: string}
             default_reachable: {type: string}
+            user_interaction: {type: string}
             cluster_id: {type: [integer, "null"]}
           required: [finding_id, component, title, vuln_class]
       toolboxes:

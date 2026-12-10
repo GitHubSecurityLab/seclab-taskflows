@@ -59,6 +59,7 @@ from .finding_ledger_models import (
     STATE_REJECTED,
     STATE_REPRODUCED,
     TARGET_AUDITED_COMMIT,
+    USER_INTERACTION,
     TARGET_LATEST_RELEASE,
     PUBLIC_BASIS_ADJUDICATOR,
     PUBLIC_BASIS_CWE_AND_LOCATION,
@@ -171,6 +172,7 @@ def finding_to_dict(f):
         "required_access": f.required_access,
         "required_config": f.required_config,
         "default_reachable": f.default_reachable,
+        "user_interaction": f.user_interaction,
         "cwe": cwe,
         "disposition_reason": f.disposition_reason,
         "already_public": _json_list(f.already_public),
@@ -522,7 +524,7 @@ def summarise_reproduction(attempts, effects_by_attempt, versions) -> dict:
 # A cluster member must be a finding the contest upheld.
 CLUSTERABLE_STATES = (STATE_CONFIRMED, STATE_REPRODUCED)
 # The preconditions that decide whether one reproduction can stand for another.
-REACHABILITY_FIELDS = ("required_access", "default_reachable", "required_config")
+REACHABILITY_FIELDS = ("required_access", "default_reachable", "required_config", "user_interaction")
 
 
 def _reachability_differences(member, representative) -> list[str]:
@@ -795,6 +797,9 @@ class FindingLedgerBackend:
             # audited tree, so that is what their target defaults to.
             columns=[
                 ("finding", "already_public", "TEXT NOT NULL DEFAULT '[]'"),
+                # Findings adjudicated before the condition existed never
+                # recorded it, which is what "unknown" means.
+                ("finding", "user_interaction", "VARCHAR NOT NULL DEFAULT 'unknown'"),
                 ("upstream_context", "audited_commit", "VARCHAR NOT NULL DEFAULT ''"),
                 ("finding", "documented_by_design", "TEXT NOT NULL DEFAULT '[]'"),
                 ("reproduction_attempt", "notes", "TEXT NOT NULL DEFAULT ''"),
@@ -978,6 +983,7 @@ class FindingLedgerBackend:
         cwe=None,
         matches_advisory=None,
         documented_by_design=None,
+        user_interaction="",
     ):
         """Resolve a contested finding. This is the only path to ``confirmed``.
 
@@ -1019,6 +1025,8 @@ class FindingLedgerBackend:
             default_reachable = _require(
                 default_reachable, DEFAULT_REACHABILITY, "default_reachable"
             )
+        if user_interaction:
+            user_interaction = _require(user_interaction, USER_INTERACTION, "user_interaction")
         with Session(self.engine) as session:
             finding = session.get(Finding, finding_id)
             if finding is None:
@@ -1041,22 +1049,24 @@ class FindingLedgerBackend:
                     f"{' or '.join(missing)} verdict has been filed. Call "
                     f"`store_contest_verdict` for each side first."
                 )
-            if position == POSITION_EXPLOITABLE and not (required_access and default_reachable):
-                missing_preconditions = [
-                    name
-                    for name, value in (
-                        ("required_access", required_access),
-                        ("default_reachable", default_reachable),
-                    )
-                    if not value
-                ]
+            missing_preconditions = [
+                name
+                for name, value in (
+                    ("required_access", required_access),
+                    ("default_reachable", default_reachable),
+                    ("user_interaction", user_interaction),
+                )
+                if not value
+            ]
+            if position == POSITION_EXPLOITABLE and missing_preconditions:
                 return (
                     f"Finding {finding_id} cannot be confirmed without its "
                     f"preconditions; {' and '.join(missing_preconditions)} "
                     f"{'is' if len(missing_preconditions) == 1 else 'are'} missing. "
                     f"Call `adjudicate_finding` again with required_access (one of: "
-                    f"{', '.join(REQUIRED_ACCESS)}) and default_reachable (one of: "
-                    f"{', '.join(DEFAULT_REACHABILITY)}). Use `unknown` for either one "
+                    f"{', '.join(REQUIRED_ACCESS)}), default_reachable (one of: "
+                    f"{', '.join(DEFAULT_REACHABILITY)}) and user_interaction (one of: "
+                    f"{', '.join(USER_INTERACTION)}). Use `unknown` for any of them "
                     f"if the code genuinely does not settle it."
                 )
             advisories = (
@@ -1092,6 +1102,7 @@ class FindingLedgerBackend:
                 finding.required_access = required_access
                 finding.required_config = required_config or ""
                 finding.default_reachable = default_reachable
+                finding.user_interaction = user_interaction
                 finding.cwe = json.dumps(_normalize_cwe(cwe))
             elif position == POSITION_NOT_EXPLOITABLE:
                 finding.state = STATE_REJECTED
@@ -1931,6 +1942,15 @@ def adjudicate_finding(
         description="One to three CWE ids, most specific first, e.g. ['CWE-78']",
         default_factory=list,
     ),
+    user_interaction: str = Field(
+        description=(
+            "Whether exploitation needs a victim to do something, such as open a file, "
+            "follow a link, visit a page or run a command. "
+            f"One of: {', '.join(USER_INTERACTION)}. Required when position is exploitable. "
+            "A recorded condition, not a rating."
+        ),
+        default="",
+    ),
     matches_advisory: list[str] = Field(
         description=(
             "Advisories from `get_upstream_context` that describe this same bug, by "
@@ -1971,6 +1991,7 @@ def adjudicate_finding(
             cwe,
             matches_advisory,
             documented_by_design,
+            user_interaction,
         )
     except InvalidLedgerValueError as exc:
         return f"Error: {exc}"

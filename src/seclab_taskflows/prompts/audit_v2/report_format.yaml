@@ -40,14 +40,16 @@ prompt: |
   this order:
 
   **Consequence:** what an attacker gets, in one or two sentences, limited to
-  the recorded `demonstrated_effects`. `reachability_only` means attacker
+  the recorded `demonstrated_effects`. If `user_interaction` is `required`,
+  say the attack needs a victim's action; never imply it does not. `reachability_only` means attacker
   input was shown to reach the sink and nothing more; say exactly that.
   **Cause:** the defect, with `[[cite:N]]` links to the code.
   **Evidence:** where the proof is: the captures and versions below.
 
   Then: the source-to-sink path with `[[cite:N]]` links; the preconditions
   exactly as recorded (`required_access`, `required_config`, whether reachable
-  by default); the CWE ids; the reproduction, as the control capture and the
+  by default, and `user_interaction`: whether a victim has to act, and what
+  they have to do); the CWE ids; the reproduction, as the control capture and the
   marker capture with `[[capture:ID]]`; each demonstrated effect with the
   excerpt its attempt records; the result at the audited commit and at the
   latest release from `reproduction_results`, with `version_ref` and, for a

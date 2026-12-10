@@ -80,9 +80,9 @@ mid-run that its finding is obviously real cannot promote it by saying so.
 
 A confirmed finding records the conditions under which it is reachable, not a
 rating of how bad it is. `adjudicate_finding` takes `required_access`,
-`required_config`, `default_reachable` and `cwe`; there is no severity field
-anywhere in the ledger, and the report stage is explicitly told not to invent
-one.
+`required_config`, `default_reachable`, `user_interaction` and `cwe`; there is
+no severity field anywhere in the ledger, and the report stage is explicitly
+told not to invent one.
 
 This is deliberate, and it is worth not undoing:
 
@@ -104,6 +104,16 @@ This is deliberate, and it is worth not undoing:
 So `default_reachable` is the bit that does the work a severity label was
 pretending to do, and `required_config` is what stops a finding that needs
 three opt-in settings from being reported as though it shipped enabled.
+
+`user_interaction` is another condition in the same sense, not a rating: it
+says whether the attack only works if a victim does something, such as open
+a file, follow a link, visit a page or run a command. It takes `none`,
+`required` or `unknown`, and confirming a finding requires it, like
+`required_access` and `default_reachable`. Without it, anyone deriving impact
+from the recorded conditions has to assume no interaction is needed, which
+overstates most client-side and file-format findings. The report states it
+for every reported finding. Findings adjudicated before the condition existed
+read as `unknown`.
 
 The demonstrated effects described next are not a rating either. They record
 what a reproduction showed, which is a fact about one run, not a judgement of
@@ -293,8 +303,8 @@ ledger checks:
 A cluster never changes a member's state; each member keeps its own
 locations, verdicts and `proposed_by`. What the ledger derives from it, in
 code, is `reproduce_separately`: true for the representative, and for any
-variant whose `required_access`, `default_reachable` or `required_config`
-differs from the representative's; false for a variant with the same
+variant whose `required_access`, `default_reachable`, `required_config` or
+`user_interaction` differs from the representative's; false for a variant with the same
 preconditions. The reproduce fan-out iterates only findings marked true, so
 a cluster is run once unless its variants differ in reachability. A cluster
 whose upheld members fall below two (one was later rejected) is reported as

@@ -38,7 +38,7 @@ server_prompt: |
   - `adjudicate_finding` is the only way a finding becomes `confirmed` or
     `rejected`. When it confirms, it also records the preconditions the finding
     is reachable under: `required_access`, `required_config`,
-    `default_reachable` and `cwe`.
+    `default_reachable`, `user_interaction` and `cwe`.
   - `store_reproduction_attempt` records an attempt against one version of the
     target, `audited_commit` or `latest_release`; the ledger fills in the
     commit or tag. Outcome `reproduced` only promotes a finding that is

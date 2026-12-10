@@ -51,6 +51,7 @@ taskflow:
             state: {type: string}
             required_access: {type: string}
             default_reachable: {type: string}
+            user_interaction: {type: string}
             proposed_by: {type: string}
             demonstrated_effects: {type: array, items: {type: string}}
             reproduction_results: {type: object}

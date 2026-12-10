@@ -92,6 +92,7 @@ def _confirm(ledger, finding_id, rationale="reachable", repo=REPO, **overrides):
     preconditions = {
         "required_access": "unauthenticated",
         "default_reachable": "yes",
+        "user_interaction": "none",
         **overrides,
     }
     return ledger.adjudicate_finding(repo, finding_id, "exploitable", rationale, **preconditions)
@@ -276,6 +277,7 @@ class TestPreconditions:
             required_access="unauthenticated",
             required_config="server.allow_uploads=true",
             default_reachable="no",
+            user_interaction="required",
             cwe=["CWE-22"],
         )
 
@@ -283,6 +285,7 @@ class TestPreconditions:
         assert finding["required_access"] == "unauthenticated"
         assert finding["required_config"] == "server.allow_uploads=true"
         assert finding["default_reachable"] == "no"
+        assert finding["user_interaction"] == "required"
         assert finding["cwe"] == ["CWE-22"]
 
     def test_omitted_preconditions_block_confirmation(self, ledger):
@@ -295,6 +298,7 @@ class TestPreconditions:
         assert finding["state"] == STATE_CANDIDATE
         assert finding["required_access"] == ""
         assert finding["default_reachable"] == ""
+        assert finding["user_interaction"] == ""
 
     def test_cwe_list_is_capped_at_three(self, ledger):
         """The report schema this feeds accepts at most three."""
@@ -307,6 +311,7 @@ class TestPreconditions:
             "reachable",
             required_access="unauthenticated",
             default_reachable="yes",
+            user_interaction="none",
             cwe=["CWE-78", "CWE-77", "CWE-20", "CWE-74", "CWE-116"],
         )
 
@@ -321,6 +326,7 @@ class TestPreconditions:
         assert "cannot be confirmed without its preconditions" in result
         assert "required_access" in result
         assert "default_reachable" in result
+        assert "user_interaction" in result
         assert ledger.get_finding(finding_id)["state"] == STATE_CANDIDATE
 
     def test_unknown_always_satisfies_the_precondition_requirement(self, ledger):
@@ -334,11 +340,13 @@ class TestPreconditions:
             "reachable",
             required_access="unknown",
             default_reachable="unknown",
+            user_interaction="unknown",
         )
 
         finding = ledger.get_finding(finding_id)
         assert finding["state"] == STATE_CONFIRMED
         assert finding["required_access"] == "unknown"
+        assert finding["user_interaction"] == "unknown"
 
     def test_rejecting_needs_no_preconditions(self, ledger):
         finding_id = _contested_finding(ledger)
@@ -357,11 +365,34 @@ class TestPreconditions:
             "input is validated",
             required_access="unauthenticated",
             default_reachable="yes",
+            user_interaction="none",
         )
 
         finding = ledger.get_finding(finding_id)
         assert finding["required_access"] == ""
         assert finding["default_reachable"] == ""
+        assert finding["user_interaction"] == ""
+
+    def test_user_interaction_alone_missing_blocks_confirmation(self, ledger):
+        """A victim's action is a condition like the others, so confirming needs it."""
+        finding_id = _contested_finding(ledger)
+
+        result = ledger.adjudicate_finding(
+            REPO,
+            finding_id,
+            "exploitable",
+            "reachable",
+            required_access="unauthenticated",
+            default_reachable="yes",
+        )
+
+        assert "user_interaction is missing" in result
+        assert ledger.get_finding(finding_id)["state"] == STATE_CANDIDATE
+
+    def test_invalid_user_interaction_is_rejected(self, ledger):
+        finding_id = _contested_finding(ledger)
+        with pytest.raises(InvalidLedgerValueError):
+            _confirm(ledger, finding_id, user_interaction="sometimes")
 
     def test_cwe_ids_are_normalized(self, ledger):
         finding_id = _contested_finding(ledger)
@@ -373,6 +404,7 @@ class TestPreconditions:
             "reachable",
             required_access="unauthenticated",
             default_reachable="yes",
+            user_interaction="none",
             cwe=["78", "CWE-22: Path Traversal", "cwe 78", "not a cwe"],
         )
 
@@ -690,8 +722,9 @@ class TestClusters:
         a = self._upheld(ledger, "src/api")
         b = self._upheld(ledger, "src/admin")
         c = self._upheld(ledger, "src/batch", required_access="authenticated")
+        d = self._upheld(ledger, "src/viewer", user_interaction="required")
 
-        message = ledger.record_cluster(REPO, [a, b, c], b, "unchecked join in files.safe_path()", "normalise in safe_path()")
+        message = ledger.record_cluster(REPO, [a, b, c, d], b, "unchecked join in files.safe_path()", "normalise in safe_path()")
 
         assert "member states are unchanged" in message
         (cluster,) = ledger.get_clusters(REPO)
@@ -703,6 +736,8 @@ class TestClusters:
         assert roles[b] == ("representative", True)
         # Different preconditions: reproduced on its own.
         assert roles[c] == ("variant", True)
+        # Needing a victim's action is a different reachability condition too.
+        assert roles[d] == ("variant", True)
         assert {m["finding_id"]: m["differs_from_representative"] for m in cluster["members"]}[c] == [
             "required_access"
         ]
@@ -1482,7 +1517,7 @@ class TestDurability:
         engine = create_engine(f"sqlite:///{state_dir / 'finding_ledger.db'}")
         Base.metadata.create_all(engine, tables=[Finding.__table__, ContestVerdict.__table__])
         with engine.begin() as conn:
-            for column in ("already_public", "documented_by_design"):
+            for column in ("already_public", "documented_by_design", "user_interaction"):
                 conn.execute(text(f"ALTER TABLE finding DROP COLUMN {column}"))
             conn.execute(
                 text(
@@ -1524,6 +1559,8 @@ class TestDurability:
             finding = ledger.get_finding(finding_id)
             assert finding["already_public"] == []
             assert finding["documented_by_design"] == []
+            # Never recorded before the condition existed, which is what unknown means.
+            assert finding["user_interaction"] == "unknown"
             attempt = finding["reproduction_attempts"][0]
             # Typed-in output from before code capture stays readable, marked as such.
             assert attempt["code_captured"] is False

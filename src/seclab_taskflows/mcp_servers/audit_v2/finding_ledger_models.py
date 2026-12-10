@@ -143,6 +143,16 @@ REACHABLE_UNKNOWN = "unknown"
 
 DEFAULT_REACHABILITY = (REACHABLE_YES, REACHABLE_NO, REACHABLE_UNKNOWN)
 
+# Whether exploitation needs a victim to do something: open a file, follow a
+# link, visit a page, run a command. Like the other preconditions this is a
+# recorded condition, not a rating. Without it a reader deriving impact has to
+# assume no interaction, which overstates client-side and file-format bugs.
+INTERACTION_NONE = "none"
+INTERACTION_REQUIRED = "required"
+INTERACTION_UNKNOWN = "unknown"
+
+USER_INTERACTION = (INTERACTION_NONE, INTERACTION_REQUIRED, INTERACTION_UNKNOWN)
+
 
 # How much of the upstream context could be fetched. A partial or unavailable
 # record still says so, so a reader can tell "no advisories" from "could not
@@ -194,6 +204,7 @@ class Finding(Base):
     required_access: Mapped[str] = mapped_column(default="")
     required_config: Mapped[str] = mapped_column(Text, default="")
     default_reachable: Mapped[str] = mapped_column(default="")
+    user_interaction: Mapped[str] = mapped_column(default="")
     # JSON-encoded list of "CWE-nnn" strings, most specific first.
     cwe: Mapped[str] = mapped_column(Text, default="[]")
     disposition_reason: Mapped[str] = mapped_column(Text, default="")

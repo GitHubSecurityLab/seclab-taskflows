@@ -20,11 +20,12 @@ prompt: |
   confirm it and a reader can tell whether they are affected. The first gets
   the report dismissed.
 
-  Record three things, and derive each from the code rather than from what the
+  Record four things, and derive each from the code rather than from what the
   vulnerability class usually implies. You cannot confirm a finding without
-  `required_access` and `default_reachable`: the ledger refuses the promotion
-  rather than recording a finding nobody can scope. `unknown` is a legitimate
-  answer for either, so answer honestly rather than guessing to get past it.
+  `required_access`, `default_reachable` and `user_interaction`: the ledger
+  refuses the promotion rather than recording a finding nobody can scope.
+  `unknown` is a legitimate answer for each, so answer honestly rather than
+  guessing to get past it.
 
   ### `required_access`
 
@@ -61,6 +62,22 @@ prompt: |
   in the record, so do not guess it. If `required_config` is non-empty, this is
   almost always `no`. If you could not determine the defaults, say `unknown`
   rather than assuming `yes`.
+
+  ### `user_interaction`
+
+  Whether the attack only works if a victim does something: opens a file,
+  follows a link, visits a page, runs a command, installs a package.
+
+  - `none`: the attacker triggers the path alone, for example by sending a
+    request to a reachable service.
+  - `required`: someone other than the attacker has to act for the attacker's
+    input to reach the sink. Say in your rationale what they have to do.
+  - `unknown`: the code does not settle it, for instance a library whose
+    callers decide when untrusted input is processed.
+
+  This is a condition, like the others, not a judgement of how much the finding
+  matters. Leaving it out would make a reader assume no interaction is needed,
+  which overstates most client-side and file-format findings.
 
   ## CWE
 
