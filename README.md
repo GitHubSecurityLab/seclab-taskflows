@@ -64,6 +64,8 @@ AI_API_ENDPOINT="https://api.githubcopilot.com"
 
 In addition, the `GH_TOKEN` environment variable also needs to be set to allow interaction with the GitHub API, such as fetching content, creating issues etc.
 
+Optionally, set `SECLAB_SOURCE_REF` to a commit SHA, tag or branch to make the audit runners (`scripts/audit/run_audit.sh` and `scripts/audit_v2/run_audit_v2.sh`) fetch the source at that ref instead of the default branch; an invalid value fails the fetch.
+
 Individual taskflows may need additional setup, please refer to the `README.md` in the relevant subdirectories for further requirements.
 
 After setting the relevant env vars, run an example taskflow with:

@@ -164,6 +164,9 @@ trap 'exit 143' TERM
 
 echo "audit v2: ${REPO}"
 echo "stages:   ${STAGES[*]}"
+if [ -n "${SECLAB_SOURCE_REF:-}" ]; then
+    echo "ref:      ${SECLAB_SOURCE_REF} (SECLAB_SOURCE_REF)"
+fi
 echo
 
 for stage in "${STAGES[@]}"; do

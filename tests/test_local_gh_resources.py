@@ -1,15 +1,18 @@
 # SPDX-FileCopyrightText: GitHub, Inc.
 # SPDX-License-Identifier: MIT
 
+import json
 import os
 import tempfile
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 import seclab_taskflows.mcp_servers.local_gh_resources as lgr_mod
+from seclab_taskflows.mcp_servers.audit_v2.target_versions import audited_commit_from_fetch
 
 
 ROOT = "owner-repo-abc1234"
@@ -80,3 +83,96 @@ class TestSourceExtraction:
     def test_source_extract_path_is_fixed_for_repo_under_test(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             assert lgr_mod._source_extract_path(tmp_dir) == Path(tmp_dir) / "repo_under_test"
+
+
+class TestPinnedSourceRef:
+    """SECLAB_SOURCE_REF pins the fetch; unset keeps today's default-branch request."""
+
+    @pytest.fixture
+    def github(self, monkeypatch):
+        requested = []
+        archive = Path(tempfile.mkdtemp()) / "served.zip"
+        _make_zip(archive, {"app.py": "print('pinned')\n"})
+
+        def handler(request):
+            requested.append(request.url.raw_path.decode())
+            return httpx.Response(
+                200,
+                content=archive.read_bytes(),
+                headers={"content-disposition": f"attachment; filename={ROOT}.zip"},
+            )
+
+        real = httpx.AsyncClient
+        monkeypatch.setattr(
+            lgr_mod.httpx, "AsyncClient", lambda *a, **kw: real(*a, transport=httpx.MockTransport(handler), **kw)
+        )
+        monkeypatch.delenv(lgr_mod.SOURCE_REF_ENV, raising=False)
+        return requested
+
+    async def _fetch(self, tmp_path):
+        result = await lgr_mod._fetch_source_zip("owner", "repo", tmp_path)
+        metadata_path = tmp_path / "owner" / "repo_source_metadata.json"
+        metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else None
+        return result, metadata
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("ref", "path"),
+        [
+            (None, "/repos/owner/repo/zipball"),
+            ("", "/repos/owner/repo/zipball"),
+            ("abc1234", "/repos/owner/repo/zipball/abc1234"),
+            ("abc1234" + "0" * 33, "/repos/owner/repo/zipball/abc1234" + "0" * 33),
+            ("v2.4.0", "/repos/owner/repo/zipball/v2.4.0"),
+            ("release/2.x", "/repos/owner/repo/zipball/release%2F2.x"),
+        ],
+    )
+    async def test_the_requested_ref_selects_the_zipball(self, github, tmp_path, monkeypatch, ref, path):
+        if ref is not None:
+            monkeypatch.setenv(lgr_mod.SOURCE_REF_ENV, ref)
+
+        result, metadata = await self._fetch(tmp_path)
+
+        assert "extracted successfully" in result
+        assert github == [path]
+        assert (tmp_path / lgr_mod.SOURCE_WORKSPACE_DIR / "app.py").exists()
+        if ref:
+            assert metadata == {"source_filename": f"{ROOT}.zip", "source_ref": ref}
+        else:
+            assert metadata == {"source_filename": f"{ROOT}.zip"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "ref",
+        ["-rf", "../main", "main..dev", "v1 .2", " v1.2", "v1.2\n", "feature/", "x.lock", "a//b", "$(id)", "v" * 300, "HEAD@{1}"],
+    )
+    async def test_an_invalid_ref_fails_instead_of_fetching_the_default_branch(
+        self, github, tmp_path, monkeypatch, ref
+    ):
+        monkeypatch.setenv(lgr_mod.SOURCE_REF_ENV, ref)
+        stale = lgr_mod._source_archive_path("owner", "repo", tmp_path)
+        _make_zip(stale, {"app.py": "old"})
+        monkeypatch.setattr(lgr_mod, "LOCAL_GH_DIR", tmp_path)
+
+        result = await lgr_mod.fetch_repo_from_gh("owner", "repo")
+
+        assert result.startswith(f"Error: invalid {lgr_mod.SOURCE_REF_ENV}")
+        assert github == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("ref", "expected"),
+        [
+            ("abc1234" + "5" * 33, "abc1234" + "5" * 33),
+            ("v2.4.0", "abc1234"),
+            ("fff1234" + "5" * 33, "abc1234"),
+        ],
+    )
+    @pytest.mark.usefixtures("github")
+    async def test_audit_v2_takes_the_audited_commit_from_the_pinned_archive(
+        self, tmp_path, monkeypatch, ref, expected
+    ):
+        monkeypatch.setenv(lgr_mod.SOURCE_REF_ENV, ref)
+        await self._fetch(tmp_path)
+
+        assert audited_commit_from_fetch(tmp_path, "owner", "repo") == expected

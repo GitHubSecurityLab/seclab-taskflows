@@ -7,7 +7,9 @@ from pydantic import Field
 import httpx
 import json
 import os
+import re
 from pathlib import Path
+from urllib.parse import quote
 import shutil
 import aiofiles
 import zipfile
@@ -26,6 +28,40 @@ GH_TOKEN = os.getenv("GH_TOKEN")
 
 LOCAL_GH_DIR = mcp_data_dir("seclab-taskflows", "local_gh_resources", "LOCAL_GH_DIR")
 SOURCE_WORKSPACE_DIR = "repo_under_test"
+
+# Opt-in: fetch the source at this commit, tag or branch instead of the
+# default branch. Unset or empty keeps the default-branch fetch.
+SOURCE_REF_ENV = "SECLAB_SOURCE_REF"
+_SHA_REF = re.compile(r"[0-9a-fA-F]{7,40}")
+_NAMED_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}")
+
+
+def source_ref() -> str:
+    """The ref requested by SECLAB_SOURCE_REF, or "" when it is unset or empty.
+
+    Accepts a 7 to 40 character hex commit SHA, or a tag or branch name made
+    of letters, digits and ``._/-`` that starts with a letter or digit and has
+    no ``..``, ``//``, trailing ``/`` or ``.``, or ``.lock`` suffix. Anything
+    else raises ValueError rather than quietly fetching the default branch.
+    """
+    value = os.environ.get(SOURCE_REF_ENV, "")
+    if value == "":
+        return ""
+    if _SHA_REF.fullmatch(value):
+        return value
+    if (
+        _NAMED_REF.fullmatch(value)
+        and ".." not in value
+        and "//" not in value
+        and not value.endswith(("/", ".", ".lock"))
+    ):
+        return value
+    msg = (
+        f"invalid {SOURCE_REF_ENV} {value!r}: expected a 7-40 character hex commit SHA or a "
+        f"tag or branch name of letters, digits and ._/- with no '..', no leading '-' and no "
+        f"whitespace. Unset it to fetch the default branch."
+    )
+    raise ValueError(msg)
 
 
 def is_subdirectory(directory, potential_subdirectory):
@@ -121,8 +157,14 @@ def _parse_content_disposition_filename(header: str | None) -> str | None:
 
 
 async def _fetch_source_zip(owner: str, repo: str, tmp_dir):
-    """Fetch the source code."""
+    """Fetch the source code, at SECLAB_SOURCE_REF if it is set."""
+    try:
+        ref = source_ref()
+    except ValueError as e:
+        return f"Error: {e}"
     url = f"https://api.github.com/repos/{owner}/{repo}/zipball"
+    if ref:
+        url += "/" + quote(ref, safe="")
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
@@ -145,6 +187,8 @@ async def _fetch_source_zip(owner: str, repo: str, tmp_dir):
                         await f.write(chunk)
         _safe_extract_source_zip(expected_path, _source_extract_path(tmp_dir))
         metadata = {"source_filename": source_filename}
+        if ref:
+            metadata["source_ref"] = ref
         metadata_path = Path(tmp_dir) / owner / f"{repo}_source_metadata.json"
         async with aiofiles.open(metadata_path, "w") as f:
             await f.write(json.dumps(metadata, indent=2))
@@ -166,6 +210,12 @@ async def fetch_repo_from_gh(owner: str, repo: str):
     owner = owner.lower()
     repo = repo.lower()
 
+    # An invalid pinned ref must not be reported as success just because an
+    # archive from an earlier fetch is still on disk.
+    try:
+        source_ref()
+    except ValueError as e:
+        return f"Error: {e}"
     result = await _fetch_source_zip(owner, repo, LOCAL_GH_DIR)
     source_path = _source_archive_path(owner, repo, LOCAL_GH_DIR)
     if not source_path.exists():

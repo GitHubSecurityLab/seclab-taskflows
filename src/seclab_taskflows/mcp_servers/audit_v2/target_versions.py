@@ -79,16 +79,26 @@ def audited_commit_from_fetch(data_dir, owner: str, repo: str) -> str:
     """The commit the source fetch step downloaded, or "" if it is not recorded.
 
     The fetch step stores the archive's filename, which GitHub derives from the
-    commit it served. That is the only record of what was actually audited:
-    asking the API for the default branch now could name a later commit.
+    commit it served, whether that was the default branch or a ref pinned
+    with SECLAB_SOURCE_REF. That is the only record of what was actually
+    audited: asking the API for the default branch now could name a later
+    commit. When the fetch was pinned to a full commit SHA that the filename
+    agrees with, the full SHA is returned.
     """
-    metadata = Path(data_dir) / owner / f"{repo}_source_metadata.json"
+    path = Path(data_dir) / owner / f"{repo}_source_metadata.json"
     try:
-        filename = json.loads(metadata.read_text()).get("source_filename") or ""
+        metadata = json.loads(path.read_text())
+        filename = metadata.get("source_filename") or ""
+        pinned = (metadata.get("source_ref") or "").lower()
     except (OSError, ValueError, AttributeError):
         return ""
     match = _ZIPBALL_COMMIT.search(filename)
-    return match.group(1).lower() if match else ""
+    if not match:
+        return ""
+    served = match.group(1).lower()
+    if re.fullmatch(r"[0-9a-f]{40}", pinned) and pinned.startswith(served):
+        return pinned
+    return served
 
 
 def safe_extract_zipball(zip_path: Path, target_dir: Path) -> None:

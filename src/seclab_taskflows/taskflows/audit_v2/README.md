@@ -517,7 +517,19 @@ Useful variants:
 
 # One stage on its own
 ./scripts/audit_v2/run_audit_v2.sh -s report <owner/repo>
+
+# Audit a pinned commit, tag or branch instead of the default branch
+SECLAB_SOURCE_REF=v2.4.0 ./scripts/audit_v2/run_audit_v2.sh <owner/repo>
 ```
+
+`SECLAB_SOURCE_REF` is read by the source fetch, so it pins what the survey
+downloads and therefore what every later stage audits. It accepts a 7 to 40
+character hex commit SHA, or a tag or branch name of letters, digits and
+`._/-` with no `..`, no leading `-` and no whitespace; any other value fails
+the fetch instead of falling back to the default branch. The audited commit
+recorded for reproduction, versions and permalinks is the commit the pinned
+archive came from (the full SHA when you pinned one). Unset, the default
+branch is fetched as before.
 
 ## The stages
 
