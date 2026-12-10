@@ -306,6 +306,53 @@ members.
 The report gives each cluster one section, listing the representative and
 every variant with how it was reproduced.
 
+## Report output
+
+The report is meant to be used as it is, by a person or by a downstream
+report pipeline, without anyone repairing links or re-checking quotes. So
+neither report model types a code location or a line of output. They write
+placeholders, and the ledger renders them from records code made:
+
+- `[[cite:N]]` and `[[code:N]]` render code citation N as a link or as a
+  block. A citation comes from `cite_code(path, start_line, end_line)`, which
+  reads the range from the fetched archive of the audited commit, not from the
+  working tree that reproduction may have modified, and records the path,
+  range and text. Its permalink is pinned to the audited commit's full SHA,
+  which the survey's upstream step resolves from the abbreviated one the fetch
+  records. Without a full SHA no citation is recorded.
+- `[[capture:ID]]` renders a reproduction capture: the command, its output
+  and its exit code, exactly as recorded. `[[capture:ID:stdout]]` and
+  `:stderr` render one stream.
+
+The report has fixed sections: Summary, Reported findings, Not reproduced,
+Already public, Documented by design, Unresolved candidates, Rejected
+findings, Method and limitations. Only reproduced findings that no advisory
+covers, and clusters whose representative is reproduced, are reported
+findings, and each entry opens with **Consequence:** (what an attacker gets,
+limited to the demonstrated effects), then **Cause:**, then **Evidence:**.
+Confirmed findings that were not reproduced appear only under "Not
+reproduced".
+
+`submit_report` renders the placeholders and checks the result in code
+(`report_render.check`). It refuses the report, listing every problem, if:
+
+- a link into the audited repository is not pinned to the audited commit or
+  does not match a recorded citation's path and range, or a link to other code
+  is not pinned to a commit;
+- a `path:line` code reference is not a permalink;
+- a fenced block is not tagged with the capture or citation it came from, or
+  its text is not in that source;
+- an entry under "Reported findings" names no finding or cluster, names one
+  that is not reproduced or is already public, or does not open with
+  consequence, cause and evidence in that order;
+- a section is missing.
+
+Only an accepted report is kept. The stage then ends with a shell step,
+`report_check.py`, that checks the kept report again against the ledger as it
+is now, writes it to `$DATA_DIR/audit_v2_report_<owner>_<repo>.md`, and fails
+the stage if no report was accepted or if it no longer passes, for example
+because a quoted capture no longer verifies.
+
 ## Upstream status at audit time
 
 A finding is wasted if the bug is already public, or fixed and released, by
@@ -480,7 +527,7 @@ Useful variants:
 | `hunt` | Three model families hunt each component in parallel, then a dedup pass folds convergent findings | creates `candidate`s, some `duplicate` |
 | `contest` | Prosecution, defense, adjudication, with the project's security statements and published advisories as citable evidence; then groups confirmed findings that one fix would close | `candidate` → `confirmed` or `rejected`; `already_public` and `documented_by_design` recorded; root-cause clusters recorded |
 | `reproduce` | Resolves the audited commit and latest release, builds and runs the target in a container, drives the path with a control case first, then a benign marker to show the flow reaches the sink; findings that reproduce are then tried against the latest release | `confirmed` → `reproduced`; per-version results and demonstrated effects recorded |
-| `report` | Writes the report, stating demonstrated effects and per-version results only as the ledger records them, listing already-public and documented-by-design findings separately, then verifies every claim in it against the ledger | read-only |
+| `report` | Writes the report with every code reference and output as a ledger placeholder, verifies it against the ledger, submits it for rendering and a code check, and fails if the kept report does not pass a final deterministic check | records code citations and the accepted report; no state changes |
 
 Each stage is a separate taskflow because each is expensive and each ends at a
 durable checkpoint. Rerunning `contest` does not re-run `hunt`.

@@ -236,10 +236,11 @@ def _merge(advisories: dict, raw_items: list, source: str) -> None:
             existing["sources"].append(source)
 
 
-async def gather(repo: str, source_dir) -> dict:
+async def gather(repo: str, source_dir, data_dir=None) -> dict:
     """Query everything for *repo* and return the record the ledger stores."""
     owner, name = normalize_repo(repo).split("/", 1)
     packages = detect_packages(source_dir)
+    audited = target_versions.audited_commit_from_fetch(data_dir, owner, name) if data_dir else ""
     advisories: dict[str, dict] = {}
     release = None
     problems: list[str] = []
@@ -275,6 +276,16 @@ async def gather(repo: str, source_dir) -> dict:
         release = await attempt(
             "latest release", target_versions.latest_release(client, owner, name)
         )
+        # The fetch records an abbreviated commit; report permalinks need the
+        # full one.
+        if audited:
+            audited = (
+                await attempt(
+                    "audited commit",
+                    target_versions.resolve_commit(client, owner, name, audited),
+                )
+                or audited
+            )
 
     if not problems:
         status = UPSTREAM_COMPLETE
@@ -294,13 +305,18 @@ async def gather(repo: str, source_dir) -> dict:
         "packages": packages,
         "latest_release": release,
         "advisories": list(advisories.values()),
+        "audited_commit": audited,
     }
 
 
-async def record(repo: str, source_dir, ledger) -> dict:
-    """Gather the upstream context for *repo* and store it in *ledger*."""
+async def record(repo: str, source_dir, ledger, data_dir=None) -> dict:
+    """Gather the upstream context for *repo* and store it in *ledger*.
+
+    *data_dir* is where the source fetch step wrote its archive metadata,
+    which names the audited commit.
+    """
     repo = normalize_repo(repo)
-    gathered = await gather(repo, source_dir)
+    gathered = await gather(repo, source_dir, data_dir)
     stored = ledger.record_upstream_context(
         repo,
         gathered["status"],
@@ -308,9 +324,11 @@ async def record(repo: str, source_dir, ledger) -> dict:
         gathered["packages"],
         gathered["latest_release"],
         gathered["advisories"],
+        gathered["audited_commit"],
     )
     return {
         "repo": repo,
+        "audited_commit": stored["audited_commit"],
         "status": stored["status"],
         "reason": stored["reason"],
         "packages": [f"{p['ecosystem']}:{p['name']}" for p in stored["packages"]],
@@ -331,7 +349,8 @@ def main(argv=None) -> int:
     if len(args) != 1 or args[0].count("/") != 1:
         print("usage: upstream_context <owner/repo>", file=sys.stderr)
         return 2
-    print(json.dumps(asyncio.run(record(args[0], _source_dir(), ledger_backend))))
+    data_dir = os.environ.get("LOCAL_GH_DIR") or os.environ.get("DATA_DIR") or "."
+    print(json.dumps(asyncio.run(record(args[0], _source_dir(), ledger_backend, data_dir))))
     return 0
 
 

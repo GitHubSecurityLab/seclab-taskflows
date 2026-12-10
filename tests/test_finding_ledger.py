@@ -7,8 +7,10 @@ These focus on the promotion rules, because the ledger -- not the prompt -- is
 what guarantees a finding cannot claim more than its recorded evidence.
 """
 
+import os
 import sqlite3
 import tempfile
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -24,6 +26,7 @@ from seclab_taskflows.mcp_servers.audit_v2.finding_ledger import (
     InvalidLedgerValueError,
     mcp,
 )
+from seclab_taskflows.mcp_servers.audit_v2 import report_check
 from seclab_taskflows.mcp_servers.audit_v2.capture_store import MAX_STREAM_CHARS, CaptureStore
 from seclab_taskflows.mcp_servers.audit_v2.repo_survey import RepoSurveyBackend
 from seclab_taskflows.mcp_servers.audit_v2.finding_ledger_models import (
@@ -769,6 +772,120 @@ class TestClusters:
         assert ledger.get_clusters(REPO) == []
 
 
+AUDITED = "a1b2c3d" + "4" * 33
+SOURCE = "\n".join(f"line {n}" for n in range(1, 41)) + "\npath = ROOT + name\nreturn open(path).read()\n"
+
+
+class TestReportOutput:
+    """Code references and output in the report come from ledger records, checked in code."""
+
+    @pytest.fixture
+    def archived(self, ledger):
+        archive = ledger.archive_dir + "/acme/widget.zip"
+        os.makedirs(os.path.dirname(archive), exist_ok=True)
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("acme-widget-a1b2c3d/src/api/files.py", SOURCE)
+        ledger.record_upstream_context(REPO, "complete", "", [], None, [], AUDITED)
+        return ledger
+
+    def test_a_citation_is_read_from_the_audited_archive_and_pinned(self, archived):
+        citation = archived.cite_code(REPO, "./src/api/files.py", 41, 42)
+
+        assert citation["text"] == "path = ROOT + name\nreturn open(path).read()"
+        assert citation["permalink"] == (
+            f"https://github.com/{REPO}/blob/{AUDITED}/src/api/files.py#L41-L42"
+        )
+        assert archived.get_citations(REPO)[0]["citation_id"] == citation["citation_id"]
+
+    @pytest.mark.parametrize(
+        ("path", "start", "end", "expected"),
+        [
+            ("../../etc/passwd", 1, 1, "not a path inside"),
+            ("src/api/missing.py", 1, 1, "not in the audited source"),
+            ("src/api/files.py", 40, 99, "out of range"),
+            ("src/api/files.py", 1, 500, "at most"),
+        ],
+    )
+    def test_a_citation_that_cannot_be_read_is_refused(self, archived, path, start, end, expected):
+        message = archived.cite_code(REPO, path, start, end)
+        assert isinstance(message, str)
+        assert expected in message
+        assert archived.get_citations(REPO) == []
+
+    def test_no_citation_without_a_full_audited_commit(self, ledger):
+        message = ledger.cite_code(REPO, "src/api/files.py", 1, 1)
+        assert "not resolved to a full SHA" in message
+
+    def _reproduced(self, ledger):
+        finding_id = _contested_finding(ledger)
+        _confirm(ledger, finding_id, "reachable")
+        _reproduce(ledger, finding_id)
+        attempt = ledger.get_finding(finding_id)["reproduction_attempts"][0]
+        return finding_id, attempt["captures"]["marker"][0]["capture_id"]
+
+    def _markdown(self, heading, citation_id, capture_id):
+        entry = (
+            f"### {heading}\n\n"
+            "**Consequence:** attacker input reaches open(); nothing more was shown.\n"
+            f"**Cause:** the name is joined unchecked in [[cite:{citation_id}]].\n"
+            "**Evidence:** the marker capture below.\n\n"
+            f"[[capture:{capture_id}]]\n"
+        )
+        sections = ["Summary", "Reported findings", "Not reproduced", "Already public",
+                    "Documented by design", "Unresolved candidates", "Rejected findings",
+                    "Method and limitations"]
+        return "\n\n".join(
+            f"## {name}\n\n{entry if name == 'Reported findings' else 'None.'}" for name in sections
+        )
+
+    def test_an_accepted_report_is_kept_and_passes_the_post_check(self, archived, tmp_path):
+        finding_id, capture_id = self._reproduced(archived)
+        citation = archived.cite_code(REPO, "src/api/files.py", 41, 41)
+
+        result = archived.submit_report(
+            REPO, self._markdown(f"Finding {finding_id}: traversal", citation["citation_id"], capture_id)
+        )
+
+        assert result["accepted"] is True, result
+        assert "POC_MARKER_7f3a file contents" in archived.get_report(REPO)["rendered"]
+        ok, message = report_check.run(REPO, archived, tmp_path)
+        assert ok, message
+        assert (tmp_path / "audit_v2_report_acme_widget.md").read_text().startswith("## Summary")
+
+    def test_reporting_a_finding_that_was_not_reproduced_is_refused(self, archived, tmp_path):
+        _, capture_id = self._reproduced(archived)
+        confirmed = _contested_finding(archived, component="src/web")
+        _confirm(archived, confirmed, "reachable")
+        citation = archived.cite_code(REPO, "src/api/files.py", 41, 41)
+
+        result = archived.submit_report(
+            REPO, self._markdown(f"Finding {confirmed}: redirect", citation["citation_id"], capture_id)
+        )
+
+        assert result["accepted"] is False
+        assert any("is not reproduced" in p for p in result["problems"])
+        assert archived.get_report(REPO) is None
+        ok, message = report_check.run(REPO, archived, tmp_path)
+        assert not ok
+        assert "No report was accepted" in message
+
+    def test_the_post_check_fails_if_a_quoted_capture_stops_verifying(self, archived, tmp_path):
+        finding_id, capture_id = self._reproduced(archived)
+        citation = archived.cite_code(REPO, "src/api/files.py", 41, 41)
+        archived.submit_report(
+            REPO, self._markdown(f"Finding {finding_id}: traversal", citation["citation_id"], capture_id)
+        )
+        with closing(sqlite3.connect(CaptureStore(archived.capture_dir).path)) as conn:
+            conn.execute("DROP TRIGGER capture_is_append_only_update")
+            conn.execute("UPDATE capture SET stdout = 'edited' WHERE capture_id = ?", (capture_id,))
+            conn.commit()
+
+        ok, message = report_check.run(REPO, archived, tmp_path)
+
+        assert not ok
+        assert "did not verify" in message
+
+
 class TestReproductionTargets:
     """Per-version results are recorded, and only the audited commit promotes."""
 
@@ -1458,6 +1575,9 @@ class TestServerWiring:
             "merge_duplicate_finding",
             "store_reproduction_attempt",
             "get_capture",
+            "cite_code",
+            "get_citations",
+            "submit_report",
             "record_cluster",
             "get_clusters",
             "get_upstream_context",

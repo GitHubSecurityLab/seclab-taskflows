@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sqlite3
+import zipfile
 from datetime import datetime, timezone
 
 from fastmcp import FastMCP
@@ -62,8 +63,10 @@ from .finding_ledger_models import (
     PUBLIC_BASIS_ADJUDICATOR,
     PUBLIC_BASIS_CWE_AND_LOCATION,
     UPSTREAM_STATUSES,
+    AuditReport,
     Base,
     ClusterMember,
+    CodeCitation,
     ContestVerdict,
     Finding,
     FindingCluster,
@@ -74,7 +77,11 @@ from .finding_ledger_models import (
     UpstreamContext,
 )
 from ..utils import normalizes_repo, process_repo
+from .audited_source import AuditedSourceError, archive_path, normalise_path, read_lines
 from .capture_store import CaptureIntegrityError, CaptureStore
+from .report_render import check as check_report
+from .report_render import permalink
+from .report_render import render as render_report
 from .repo_survey_models import SURVEY_DB_FILENAME, SecurityStatement, security_statement_to_dict
 from .repo_survey_models import Base as SurveyBase
 from .schema_init import open_state_engine
@@ -92,6 +99,13 @@ SURVEY = mcp_data_dir("seclab-taskflows", "repo_survey", "REPO_SURVEY_DIR")
 # The reproduction capture store, read to check cited evidence. It defaults to
 # the ledger's own directory, which is where the reproduction shell writes it.
 CAPTURES = os.environ.get("AUDIT_V2_CAPTURE_DIR") or str(MEMORY)
+# Where the source fetch step left the archive of the audited commit.
+ARCHIVES = os.environ.get("LOCAL_GH_DIR") or str(MEMORY)
+
+# The longest range one citation may cover; a permalink to a whole file
+# points at nothing in particular.
+MAX_CITED_LINES = 120
+_CAPTURE_ID = re.compile(r"cap-[0-9a-f]{32}")
 
 
 def _merge_labels(*label_groups) -> str:
@@ -242,6 +256,19 @@ def attempt_to_dict(a, effects=(), captures=None):
     }
 
 
+def citation_to_dict(c):
+    return {
+        "citation_id": c.id,
+        "repo": c.repo,
+        "path": c.path,
+        "start_line": c.start_line,
+        "end_line": c.end_line,
+        "commit": c.commit,
+        "permalink": permalink(c.repo, c.commit, c.path, c.start_line, c.end_line),
+        "text": c.text,
+    }
+
+
 def target_version_to_dict(v):
     return {
         "repo": v.repo,
@@ -279,6 +306,7 @@ def advisory_to_dict(a):
 def upstream_context_to_dict(c, advisories):
     return {
         "repo": c.repo,
+        "audited_commit": c.audited_commit,
         "status": c.status,
         "reason": c.reason,
         "packages": _json_list(c.packages),
@@ -732,9 +760,16 @@ class FindingLedgerBackend:
     findings, and then have nothing to show at the end.
     """
 
-    def __init__(self, state_dir: str, survey_dir: str | None = None, capture_dir: str | None = None):
+    def __init__(
+        self,
+        state_dir: str,
+        survey_dir: str | None = None,
+        capture_dir: str | None = None,
+        archive_dir: str | None = None,
+    ):
         self.state_dir = state_dir
         self.capture_dir = capture_dir or state_dir
+        self.archive_dir = archive_dir or state_dir
         # Opened on first use: only a documented-by-design reference needs it.
         self.survey_dir = survey_dir or state_dir
         self._survey_engine = None
@@ -752,12 +787,15 @@ class FindingLedgerBackend:
                 UpstreamAdvisory.__table__,
                 FindingCluster.__table__,
                 ClusterMember.__table__,
+                CodeCitation.__table__,
+                AuditReport.__table__,
             ],
             # Columns added after the first release of the ledger. Attempts
             # recorded before per-version reproduction all ran against the
             # audited tree, so that is what their target defaults to.
             columns=[
                 ("finding", "already_public", "TEXT NOT NULL DEFAULT '[]'"),
+                ("upstream_context", "audited_commit", "VARCHAR NOT NULL DEFAULT ''"),
                 ("finding", "documented_by_design", "TEXT NOT NULL DEFAULT '[]'"),
                 ("reproduction_attempt", "notes", "TEXT NOT NULL DEFAULT ''"),
                 # Attempts from before code capture read as not code-captured.
@@ -1342,6 +1380,151 @@ class FindingLedgerBackend:
         with Session(self.engine) as session:
             return _cluster_views(session, repo)[1]
 
+    def _audited_commit(self, session, repo) -> str:
+        """The audited commit as a full SHA, or "" if the pipeline never resolved one."""
+        upstream = session.get(UpstreamContext, repo)
+        versions = session.get(TargetVersion, repo)
+        for candidate in (
+            upstream.audited_commit if upstream else "",
+            versions.audited_commit if versions else "",
+        ):
+            if re.fullmatch(r"[0-9a-f]{40}", candidate or ""):
+                return candidate
+        return ""
+
+    @normalizes_repo
+    def cite_code(self, repo, path, start_line, end_line):
+        """Read a line range of the audited source and record it as a citation.
+
+        Returns the citation, with its permalink pinned to the audited commit,
+        or a message saying why nothing was recorded. The text is read from the
+        fetched archive, never supplied by the caller.
+        """
+        try:
+            start, end = int(start_line), int(end_line)
+        except (TypeError, ValueError):
+            return "start_line and end_line must be integers"
+        if start < 1 or end < start:
+            return f"invalid line range {start_line}-{end_line}"
+        if end - start + 1 > MAX_CITED_LINES:
+            return f"cite at most {MAX_CITED_LINES} lines at a time"
+        try:
+            path = normalise_path(path)
+        except AuditedSourceError as exc:
+            return str(exc)
+        with Session(self.engine) as session:
+            commit = self._audited_commit(session, repo)
+            if not commit:
+                return (
+                    f"The audited commit of {repo} is not resolved to a full SHA, so no "
+                    f"permalink can be pinned. The survey's upstream step records it."
+                )
+            try:
+                lines = read_lines(archive_path(self.archive_dir, repo), path)
+            except (AuditedSourceError, OSError, zipfile.BadZipFile) as exc:
+                return f"Cannot cite {path}: {exc}"
+            if end > len(lines):
+                return f"{path} has {len(lines)} lines; {start}-{end} is out of range"
+            citation = CodeCitation(
+                repo=repo,
+                path=path,
+                start_line=start,
+                end_line=end,
+                commit=commit,
+                text="\n".join(lines[start - 1 : end]),
+            )
+            session.add(citation)
+            session.commit()
+            return citation_to_dict(citation)
+
+    @normalizes_repo
+    def get_citations(self, repo):
+        with Session(self.engine) as session:
+            return [
+                citation_to_dict(c)
+                for c in session.query(CodeCitation).filter_by(repo=repo).order_by(CodeCitation.id)
+            ]
+
+    def _report_context(self, repo, markdown) -> dict:
+        """Everything the deterministic check compares a report against."""
+        with Session(self.engine) as session:
+            commit = self._audited_commit(session, repo)
+            citations = {
+                c.id: citation_to_dict(c)
+                for c in session.query(CodeCitation).filter_by(repo=repo, commit=commit)
+            }
+            findings = {
+                f.id: {"state": f.state, "already_public": _json_list(f.already_public)}
+                for f in session.query(Finding).filter_by(repo=repo)
+            }
+            clusters = {
+                c["cluster_id"]: {"active": c["active"], "representative_id": c["representative_id"]}
+                for c in _cluster_views(session, repo)[1]
+            }
+        ids = sorted(set(_CAPTURE_ID.findall(markdown)))
+        try:
+            found = CaptureStore(self.capture_dir, read_only=True).get(ids)
+        except (CaptureIntegrityError, sqlite3.Error) as exc:
+            msg = f"the capture store did not verify, so no output can be quoted: {exc}"
+            raise InvalidLedgerValueError(msg) from exc
+        return {
+            "repo": repo,
+            "commit": commit,
+            "citations": citations,
+            "captures": {i: r for i, r in found.items() if r["repo"] == repo},
+            "findings": findings,
+            "clusters": clusters,
+        }
+
+    @normalizes_repo
+    def submit_report(self, repo, markdown):
+        """Render a report's references and check it in code; store it only if it passes.
+
+        Returns ``{"accepted": True, "report_id", "rendered"}`` or
+        ``{"accepted": False, "problems": [...]}``. Nothing about a rejected
+        report is stored.
+        """
+        markdown = markdown or ""
+        context = self._report_context(repo, markdown)
+        rendered, problems = render_report(markdown, context["citations"], context["captures"])
+        if not context["commit"]:
+            problems.append("the audited commit is not resolved to a full SHA")
+        problems += check_report(rendered, context)
+        if problems:
+            return {"accepted": False, "problems": problems}
+        with Session(self.engine) as session:
+            report = AuditReport(repo=repo, source=markdown, rendered=rendered)
+            session.add(report)
+            session.commit()
+            return {"accepted": True, "report_id": report.id, "rendered": rendered}
+
+    @normalizes_repo
+    def get_report(self, repo):
+        with Session(self.engine) as session:
+            report = (
+                session.query(AuditReport).filter_by(repo=repo).order_by(AuditReport.id.desc()).first()
+            )
+            if report is None:
+                return None
+            return {
+                "report_id": report.id,
+                "source": report.source,
+                "rendered": report.rendered,
+                "created_at": report.created_at.isoformat(),
+            }
+
+    @normalizes_repo
+    def recheck_report(self, repo) -> list[str]:
+        """Check the latest accepted report again, against the ledger as it is now."""
+        report = self.get_report(repo)
+        if report is None:
+            return [f"no report has been accepted for {repo}"]
+        try:
+            context = self._report_context(repo, report["rendered"])
+        except InvalidLedgerValueError as exc:
+            return [str(exc)]
+        return check_report(report["rendered"], context)
+
     @normalizes_repo
     def record_target_versions(
         self,
@@ -1375,7 +1558,7 @@ class FindingLedgerBackend:
 
     @normalizes_repo
     def record_upstream_context(
-        self, repo, status, reason, packages, latest_release, advisories
+        self, repo, status, reason, packages, latest_release, advisories, audited_commit=""
     ):
         """Replace what is known to be public upstream. Not exposed as a ledger tool.
 
@@ -1391,6 +1574,7 @@ class FindingLedgerBackend:
             context = session.get(UpstreamContext, repo) or UpstreamContext(repo=repo)
             context.status = status
             context.reason = reason or ""
+            context.audited_commit = (audited_commit or "").lower()
             context.packages = json.dumps(list(packages or []))
             context.latest_release_tag = latest_release.get("tag") or ""
             context.latest_release_commit = latest_release.get("commit") or ""
@@ -1489,6 +1673,8 @@ class FindingLedgerBackend:
             session.query(Finding).filter_by(repo=repo).delete()
             session.query(ClusterMember).filter_by(repo=repo).delete()
             session.query(FindingCluster).filter_by(repo=repo).delete()
+            session.query(CodeCitation).filter_by(repo=repo).delete()
+            session.query(AuditReport).filter_by(repo=repo).delete()
             # The versions and upstream context belong to the run being
             # cleared: the next run fetches the source again and resolves its
             # own.
@@ -1587,7 +1773,7 @@ class FindingLedgerBackend:
         return {"repo": repo.lower(), "total": len(findings), "by_state": counts}
 
 
-backend = FindingLedgerBackend(MEMORY, SURVEY, CAPTURES)
+backend = FindingLedgerBackend(MEMORY, SURVEY, CAPTURES, ARCHIVES)
 
 mcp = FastMCP("FindingLedger")
 
@@ -1895,6 +2081,50 @@ def get_capture(
     if record is None:
         return f"No capture with id {capture_id}"
     return json.dumps(record)
+
+
+@mcp.tool()
+def cite_code(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+    path: str = Field(description="File path relative to the repository root"),
+    start_line: int = Field(description="First line of the range, 1-based"),
+    end_line: int = Field(description="Last line of the range, inclusive"),
+):
+    """Read lines of the audited source and record them as a citation for the report.
+
+    The ledger reads the file from the archive of the audited commit and
+    returns the citation id, the text, and a permalink pinned to that commit.
+    Use `[[cite:N]]` or `[[code:N]]` in the report; never type a code link.
+    """
+    result = backend.cite_code(process_repo(owner, repo), path, start_line, end_line)
+    return json.dumps(result) if isinstance(result, dict) else result
+
+
+@mcp.tool()
+def get_citations(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+):
+    """Get every code citation recorded for the repo, with its permalink and text."""
+    return json.dumps(backend.get_citations(process_repo(owner, repo)))
+
+
+@mcp.tool()
+def submit_report(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+    markdown: str = Field(description="The full report, with [[cite:N]], [[code:N]] and [[capture:ID]] placeholders"),
+):
+    """Submit the final report. The ledger renders its references and checks it in code.
+
+    Returns the rendered report if it passes, or every problem found if it
+    does not; fix them and submit again. Only an accepted report is kept.
+    """
+    try:
+        return json.dumps(backend.submit_report(process_repo(owner, repo), markdown))
+    except InvalidLedgerValueError as exc:
+        return f"Error: {exc}"
 
 
 @mcp.tool()

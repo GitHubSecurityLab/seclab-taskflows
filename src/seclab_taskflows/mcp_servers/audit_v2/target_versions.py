@@ -133,6 +133,13 @@ async def latest_release(client, owner: str, repo: str) -> dict | None:
     }
 
 
+async def resolve_commit(client, owner: str, repo: str, ref: str) -> str:
+    """The full commit SHA *ref* names."""
+    response = await client.get(f"/repos/{owner}/{repo}/commits/{quote(ref, safe='')}")
+    response.raise_for_status()
+    return response.json()["sha"].lower()
+
+
 async def resolve_latest_release(client, owner: str, repo: str):
     """Return ``(tag, commit)`` for the latest published release, or None if there is none."""
     release = await latest_release(client, owner, repo)

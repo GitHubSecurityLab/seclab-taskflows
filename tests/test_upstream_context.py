@@ -79,6 +79,8 @@ def _github(fail=()):
             )
         if path == "/repos/acme/widget/commits/v2.4.0":
             return httpx.Response(200, json={"sha": "9F8E7D6C"})
+        if path == "/repos/acme/widget/commits/a1b2c3d":
+            return httpx.Response(200, json={"sha": "A1B2C3D" + "4" * 33})
         return httpx.Response(404)
 
     def client():
@@ -211,3 +213,19 @@ async def test_a_tree_without_manifests_still_checks_repository_advisories(tmp_p
 def test_cli_rejects_a_malformed_repo(capsys):
     assert uc.main(["not-a-repo"]) == 2
     assert "usage" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_the_audited_commit_is_resolved_to_a_full_sha(tree, ledger, monkeypatch):
+    """Report permalinks are pinned to it, and the fetch only records an abbreviation."""
+    data_dir = tree.parent
+    (data_dir / "acme").mkdir()
+    (data_dir / "acme" / "widget_source_metadata.json").write_text(
+        json.dumps({"source_filename": "acme-widget-a1b2c3d.zip"})
+    )
+    monkeypatch.setattr(uc, "_github_client", _github())
+
+    summary = await uc.record(REPO, tree, ledger, data_dir)
+
+    assert summary["audited_commit"] == "a1b2c3d" + "4" * 33
+    assert ledger.get_upstream_context(REPO)["audited_commit"] == "a1b2c3d" + "4" * 33

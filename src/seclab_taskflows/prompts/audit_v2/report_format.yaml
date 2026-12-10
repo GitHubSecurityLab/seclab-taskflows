@@ -1,0 +1,99 @@
+# SPDX-FileCopyrightText: GitHub, Inc.
+# SPDX-License-Identifier: MIT
+
+seclab-taskflow-agent:
+  version: "1.0"
+  filetype: prompt
+
+prompt: |
+  ## Report format
+
+  The report is checked in code before it is kept. Anything that breaks the
+  rules below is refused, so follow them exactly.
+
+  ### References are placeholders, never typed
+
+  - `[[cite:N]]` becomes a link to citation N, pinned to the audited commit.
+    Get N from `cite_code` (or `get_citations`). Never type a code link or a
+    `path:line` reference.
+  - `[[code:N]]`, on a line of its own, becomes citation N's lines as a code
+    block.
+  - `[[capture:ID]]`, on a line of its own, becomes capture ID as a block: the
+    command, its output and its exit code. `[[capture:ID:stdout]]` and
+    `[[capture:ID:stderr]]` show one stream. Use only captures that the
+    finding's reproduction attempts cite.
+  - Write no fenced code block yourself. Every block in the report comes from
+    one of these placeholders.
+
+  ### Sections, in this order
+
+  ## Summary
+  What was audited, how many findings reached each state, how many of the
+  reported findings are new, and the headline result in two or three
+  sentences.
+
+  ## Reported findings
+  Only findings in state `reproduced` that no advisory already covers, and
+  root-cause clusters whose representative is reproduced. One entry per
+  finding or per cluster, headed `### Finding N: <title>` or
+  `### Cluster N: <root cause>`. Every entry opens with these three lines, in
+  this order:
+
+  **Consequence:** what an attacker gets, in one or two sentences, limited to
+  the recorded `demonstrated_effects`. `reachability_only` means attacker
+  input was shown to reach the sink and nothing more; say exactly that.
+  **Cause:** the defect, with `[[cite:N]]` links to the code.
+  **Evidence:** where the proof is: the captures and versions below.
+
+  Then: the source-to-sink path with `[[cite:N]]` links; the preconditions
+  exactly as recorded (`required_access`, `required_config`, whether reachable
+  by default); the CWE ids; the reproduction, as the control capture and the
+  marker capture with `[[capture:ID]]`; each demonstrated effect with the
+  excerpt its attempt records; the result at the audited commit and at the
+  latest release from `reproduction_results`, with `version_ref` and, for a
+  version not reproduced, its `notes`; and any `documented_by_design` excerpt
+  that narrows the finding, quoted with its path and line range. Describe
+  what the sink could do beyond the recorded effects only as potential
+  impact, labelled as not demonstrated. If an attempt's `code_captured` is
+  false, say its output was typed in before output was captured in code, and
+  do not present it as captured.
+
+  A cluster entry names the shared defect and the one fix, then lists the
+  representative and every variant with its component, `[[cite:N]]` locations,
+  state, and how it was reproduced: on its own, or through the
+  representative's reproduction because its preconditions match.
+
+  ## Not reproduced
+  Findings in state `confirmed`: what the adjudicator concluded, and why
+  reproduction did not succeed, distinguishing an attempt that showed the
+  finding does not hold from one that was inconclusive. These are never
+  reported findings.
+
+  ## Already public
+  Reproduced or confirmed findings that a published advisory covers: title,
+  component, state, and every `already_public` entry with its advisory id,
+  CVE id, URL and `basis`. Never describe these as new.
+
+  ## Documented by design
+  Rejected findings the project documents as intended: title, component,
+  every `documented_by_design` excerpt quoted exactly with its path and line
+  range, and the adjudicator's reasoning.
+
+  ## Unresolved candidates
+  Findings the adjudicator left `uncertain`, with what would settle them.
+
+  ## Rejected findings
+  A short list of the other rejected findings: title, component, and the
+  one-line reason.
+
+  ## Method and limitations
+  How the audit worked, and the limitations that apply to this run:
+  components not covered, reproductions that could not be attempted, an
+  upstream context whose `status` is not `complete` (with its `reason`), and
+  that a rejected finding is a model judgement rather than a proof of safety.
+
+  Write "None." under a section with nothing in it rather than leaving it out.
+
+  Do not assign severity ratings, CVSS scores or risk rankings, and do not
+  order findings as though one had been rated above another. Demonstrated
+  effects are observations, not a rating.

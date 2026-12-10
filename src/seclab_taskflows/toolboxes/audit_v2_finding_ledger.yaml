@@ -13,6 +13,8 @@ server_params:
     REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
     # Read-only here: the reproduction shell writes captures, the ledger checks them.
     AUDIT_V2_CAPTURE_DIR: "{{ env('DATA_DIR') }}"
+    # Where the fetched archive of the audited commit is; citations read it.
+    LOCAL_GH_DIR: "{{ env('DATA_DIR') }}"
     LOG_DIR: "{{ env('LOG_DIR') }}"
 
 server_prompt: |
@@ -61,6 +63,12 @@ server_prompt: |
     called once after hunting, from the runner's own record of which model ran
     which branch; a hunter cannot reliably name the model it is running as, so
     it is never asked to.
+
+  For the report, `cite_code` reads a line range from the archive of the
+  audited commit and records it as a citation with a pinned permalink, and
+  `submit_report` renders the report's `[[cite:N]]`, `[[code:N]]` and
+  `[[capture:ID]]` placeholders and checks the result in code, keeping it only
+  if it passes.
 
   This means a finding can never claim more certainty than its recorded
   evidence supports. Do not describe a finding as confirmed or reproduced in

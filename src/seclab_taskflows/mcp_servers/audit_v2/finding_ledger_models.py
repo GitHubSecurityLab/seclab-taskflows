@@ -341,6 +341,9 @@ class UpstreamContext(Base):
     __tablename__ = "upstream_context"
 
     repo: Mapped[str] = mapped_column(primary_key=True)
+    # The audited commit, resolved to a full SHA when the API could be
+    # reached, so report permalinks can be pinned to it.
+    audited_commit: Mapped[str] = mapped_column(default="")
     status: Mapped[str] = mapped_column(default=UPSTREAM_UNAVAILABLE)
     reason: Mapped[str] = mapped_column(Text, default="")
     # JSON list of {"ecosystem", "name", "manifest"} the advisories were looked up for.
@@ -407,3 +410,35 @@ class ClusterMember(Base):
     cluster_id = Column(Integer, ForeignKey("finding_cluster.id", ondelete="CASCADE"))
     finding_id: Mapped[int] = mapped_column(unique=True)
     repo: Mapped[str] = mapped_column(index=True)
+
+
+class CodeCitation(Base):
+    """A range of audited source the ledger read itself, for a pinned permalink.
+
+    Written by `cite_code` from the fetched archive of the audited commit, so
+    the path, line range and text a report links to are what that commit
+    contains, not what a model typed.
+    """
+
+    __tablename__ = "code_citation"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    repo: Mapped[str] = mapped_column(index=True)
+    path: Mapped[str]
+    start_line: Mapped[int]
+    end_line: Mapped[int]
+    commit: Mapped[str]
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class AuditReport(Base):
+    """A report that passed the deterministic check when it was submitted."""
+
+    __tablename__ = "audit_report"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    repo: Mapped[str] = mapped_column(index=True)
+    source: Mapped[str] = mapped_column(Text)
+    rendered: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

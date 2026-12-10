@@ -17,6 +17,14 @@ globals:
 # Overclaiming is the failure mode that costs an audit its credibility, and it
 # is the one failure a reader cannot detect on their own, so it gets its own
 # check.
+#
+# Neither model types a code location or a line of output. Both write
+# placeholders that the ledger renders from records code made: citations read
+# from the audited archive, and captures recorded when the reproduction ran.
+# The checker submits the report to the ledger, which renders and checks it in
+# code and keeps it only if it passes, and a final shell step checks the kept
+# report again and fails the stage if anything is wrong. A downstream consumer
+# can then use the report without repairing it.
 taskflow:
   - task:
       id: findings
@@ -85,9 +93,9 @@ taskflow:
       must_complete: false
       capture: response
       model: reporting
-      max_steps: 60
+      max_steps: 80
       name: draft report
-      description: Write the audit report from the ledger.
+      description: Write the audit report from the ledger, with every reference as a placeholder.
       agents:
         - seclab_taskflow_agent.personalities.assistant
       user_prompt: |
@@ -109,7 +117,7 @@ taskflow:
         {% endif %}
         {% if f.reproduction_results is defined and f.state in ('reproduced', 'confirmed') %}
         {% for target, r in f.reproduction_results | dictsort %}
-          {{ target }} {{ r.version_ref or '(version not recorded)' }}: {{ r.result }}{{ (' (demonstrated: ' ~ (r.demonstrated_effects | join(', ')) ~ ')') if r.demonstrated_effects else '' }}
+          {{ target }} {{ r.version_ref or '(version not recorded)' }}: {{ r.result }}{{ (' (demonstrated: ' ~ (r.demonstrated_effects | join(', ')) ~ ')') if r.demonstrated_effects else '' }}{{ '' if r.code_captured else ' [output not captured by code]' }}
         {% endfor %}
         {% endif %}
         {% endfor %}
@@ -118,122 +126,15 @@ taskflow:
         `confirmed`, and for every rejected finding with a non-empty
         `documented_by_design`, to get its flow, locations, contest verdicts,
         reproduction attempts, per-version results and references. Call
-        `get_upstream_context` once for the repo. Do not write about a finding
-        you have not read.
+        `get_clusters` and `get_upstream_context` once for the repo. Do not
+        write about a finding you have not read.
 
-        Findings that share a `cluster_id` are one defect. Call
-        `get_clusters` for the repo, and wherever this report would list such
-        findings, give them one section per cluster instead, headed by the
-        cluster's root cause and fix. List the representative and every
-        variant in it with its component, locations, state, and how it was
-        reproduced: on its own, or through the representative's reproduction
-        because its preconditions match (`reproduce_separately` is false).
-        Never present two members of one cluster as separate defects.
+        For every code location you mention, call `cite_code` with the path
+        and the line range you want to show, and use the citation it returns.
+        For every piece of output, use a capture the finding's reproduction
+        attempts cite; `get_capture` shows you its contents.
 
-        A finding whose `already_public` list is not empty is already covered
-        by a published advisory. It belongs in "Already public" and nowhere
-        else, and it is never presented as new: not in the summary's count of
-        new findings, and not in the reproduced or confirmed sections.
-
-        Structure the report as Markdown:
-
-        ## Summary
-        What was audited, how many findings reached each state, how many of
-        the reproduced and confirmed ones are new and how many are already
-        public, and the headline result in two or three sentences.
-
-        ## Reproduced findings
-        The strongest new results: findings that were argued, confirmed, and
-        then actually triggered in a container, and that no recorded advisory
-        already covers. For each one give the title,
-        component, the source-to-sink path with its locations, the CWE ids,
-        and the exact reproduction: the commands and output of the control
-        and marker captures, read with `get_capture`. If an attempt's
-        `code_captured` is false, its output was typed in by a model before
-        this pipeline captured output in code: say so, and do not present it
-        as captured output. State the preconditions exactly as
-        the ledger records them: `required_access`, `required_config`, and
-        whether the path is reachable in the default configuration.
-
-        Then state what the reproduction demonstrated, using only the ledger:
-        - Demonstrated effects: list the finding's `demonstrated_effects`
-          exactly as recorded, each with the `excerpt` its reproduction attempt
-          stores for it. `reachability_only` means the input was shown to reach
-          the sink and nothing more; say exactly that. Describe what the sink
-          could do beyond the recorded effects only as potential impact,
-          labelled as not demonstrated.
-        - Versions: give the result at the audited commit and at the latest
-          release from `reproduction_results`, with the commit or tag in
-          `version_ref`. For a version that was not reproduced, give its
-          `notes`, so the reader can tell a fixed release from one nobody
-          tried.
-        - Documented design: if `documented_by_design` is not empty, the
-          finding was confirmed in a form narrowed by the project's own
-          documentation. Quote each excerpt with its path and line range and
-          say how it narrows the finding.
-
-        ## Confirmed but not reproduced
-        New findings that survived adversarial review but were not triggered,
-        with any documented narrowing quoted as above. For
-        each one, say what the adjudicator concluded and exactly why
-        reproduction did not succeed: whether the attempt showed the finding
-        does not hold, or whether it was inconclusive because the target could
-        not be built, started or reached. These are different results and the
-        reader needs to be able to tell them apart.
-
-        ## Already public
-        Reproduced or confirmed findings that a published advisory already
-        covers. For each one give the title, component and state, then every
-        entry in `already_public`: the advisory id, CVE id and URL, and its
-        `basis` (`cwe_and_location` means the ledger matched it on a shared CWE
-        and a named path or function, `adjudicator` means the adjudicator
-        linked it). Then say whether the latest release still reproduces it,
-        from `reproduction_results`. Never describe these as new findings.
-
-        ## Documented by design
-        Rejected findings that the project documents as intended behaviour.
-        For each one give the title and component, quote every excerpt in
-        `documented_by_design` exactly, with its path and line range, and give
-        the adjudicator's reasoning from `disposition_reason`. These are a
-        record of behaviour the project already accepts, not vulnerabilities.
-
-        ## Unresolved candidates
-        Findings the adjudicator marked `uncertain`, with what would be needed
-        to settle them. These need a human.
-
-        ## Rejected findings
-        A short table of the other rejected findings: title, component, and
-        the one-line reason each was rejected. This is the audit trail for
-        what was looked at and dismissed.
-
-        ## Method and limitations
-        How the audit worked: components mapped, hunted by several model
-        families independently, candidates deduplicated, each argued by a
-        prosecution and a defense and decided by a third model, confirmed
-        findings then run in a sandboxed container against the audited commit
-        and, where it differs, the latest release. Then the limitations that
-        actually apply to this run: components not covered, reproductions that
-        could not be attempted, an upstream context whose `status` is not
-        `complete` (give its `reason`, since it means public advisories may
-        have been missed), and the fact that a rejected finding is a model
-        judgement rather than a proof of safety.
-
-        Write for an engineer who has to act on this. Be precise about
-        locations and specific about impact.
-
-        Do not overclaim. A finding's state is what the ledger says it is:
-        describe a finding as reproduced only if its state is `reproduced`, and
-        as confirmed only if its state is `confirmed`. Never present a rejected
-        or uncertain finding as though it were real.
-
-        Do not assign severity ratings. This pipeline deliberately does not
-        produce them: whether a finding matters depends on how the reader
-        deploys the code, which this audit cannot see. Report the preconditions
-        the ledger records and let the reader judge. Do not invent a
-        critical/high/medium/low label, a CVSS score, or a risk ranking, and do
-        not order findings as though one had been rated above another.
-        Demonstrated effects are observations, not a rating: report them as
-        recorded and do not rank findings by them.
+        {% include 'seclab_taskflows.prompts.audit_v2.report_format' %}
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger
 
@@ -241,56 +142,66 @@ taskflow:
       if: "outputs.draft is defined and outputs.draft"
       must_complete: false
       model: adjudication
-      max_steps: 60
-      name: check report against ledger
-      description: Verify the draft does not claim more than the ledger records.
+      max_steps: 80
+      name: check and submit report
+      description: Verify the draft against the ledger, then submit it for the code check.
       agents:
         - seclab_taskflow_agent.personalities.assistant
       user_prompt: |
         Below is a draft audit report for {{ globals.repo }}. Check it against
-        the finding ledger, which is the source of truth.
+        the finding ledger, which is the source of truth, then submit it.
 
         For every finding the draft describes, call `get_finding` and confirm:
 
-        1. The state the draft implies matches the state in the ledger. A
-           finding described as reproduced must be in state `reproduced`; one
-           described as confirmed must be in state `confirmed`.
-        2. Any reproduction the draft describes appears in that finding's
-           reproduction attempts, with outcome `reproduced`, and every quoted
-           output matches a cited capture (`get_capture`) exactly. Output from
-           an attempt whose `code_captured` is false must be labelled as
-           typed in, not captured.
-        3. The preconditions and CWE ids in the draft match those in the
-           ledger, and the draft has not added a severity rating, CVSS score or
-           risk ranking of its own. The ledger records no severity; a draft
-           that asserts one is claiming something no stage decided.
-        4. The locations quoted in the draft appear in the finding.
-        5. Every effect the draft says was demonstrated is in the finding's
-           `demonstrated_effects` (or, for the latest release, in
-           `reproduction_results.latest_release.demonstrated_effects`), and
-           the excerpt quoted for it matches the one the reproduction attempt
-           records. Impact beyond the recorded effects must be labelled as not
+        1. The section a finding is in matches its state. Only a `reproduced`
+           finding, or a cluster whose representative is reproduced, is under
+           "Reported findings". A `confirmed` finding is only under "Not
+           reproduced". A finding with a non-empty `already_public` is only
+           under "Already public", and a rejected finding with a non-empty
+           `documented_by_design` only under "Documented by design".
+        2. Each reported entry opens with what an attacker gets, then the
+           cause, then where the evidence is, as the format below requires,
+           and the consequence claims no more than the recorded
+           `demonstrated_effects`; anything beyond them is labelled as not
            demonstrated.
-        6. The result, commit or tag, and notes the draft gives for the
-           audited commit and the latest release match `reproduction_results`.
-        7. Every finding with a non-empty `already_public` appears only under
-           "Already public", with the advisory ids and URLs the ledger records,
-           and the draft never calls it new or counts it as new.
-        8. Every quoted security statement matches an excerpt in the finding's
-           `documented_by_design` word for word, with the same path and line
-           range, and every rejected finding with a non-empty
-           `documented_by_design` appears under "Documented by design".
+        3. The preconditions, CWE ids, per-version results, advisory ids and
+           quoted statements match the ledger, and the draft has added no
+           severity rating, CVSS score or risk ranking of its own.
+        4. Code locations are `[[cite:N]]` or `[[code:N]]` and output is
+           `[[capture:ID]]`. Replace any typed code link, `path:line`
+           reference or pasted output with the placeholder for the citation
+           or capture it should come from, calling `cite_code` where a
+           citation does not exist yet.
 
-        Then output the final report: the draft with every discrepancy
-        corrected, so that it says exactly what the ledger supports and no
-        more. If the draft was accurate, output it unchanged.
+        Then call `submit_report` with the corrected report. The ledger renders
+        the placeholders and checks the result in code; if it lists problems,
+        fix every one and submit again until it is accepted. Finally output
+        the rendered report the ledger returned, followed by a short
+        `## Verification notes` section listing every correction you made.
 
-        After the report, add a short section `## Verification notes` listing
-        every correction you made, or stating that the draft matched the ledger
-        as written.
+        {% include 'seclab_taskflows.prompts.audit_v2.report_format' %}
 
         --- DRAFT REPORT ---
 
         {{ outputs.draft }}
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  # Code, not a model, has the last word. The ledger only keeps a report that
+  # passed its check, and this step checks the kept report again against the
+  # ledger as it is now, writes it to the data directory, and fails the stage
+  # if no report was accepted or if it no longer passes.
+  - task:
+      if: "outputs.findings | length > 0"
+      must_complete: true
+      headless: true
+      name: check report
+      description: Check the accepted report deterministically and write it out.
+      env:
+        AUDIT_V2_REPO: "{{ globals.repo }}"
+        FINDING_LEDGER_DIR: "{{ env('DATA_DIR') }}"
+        REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
+        AUDIT_V2_CAPTURE_DIR: "{{ env('DATA_DIR') }}"
+        LOCAL_GH_DIR: "{{ env('DATA_DIR') }}"
+      run: |
+        python -m seclab_taskflows.mcp_servers.audit_v2.report_check "$AUDIT_V2_REPO"
