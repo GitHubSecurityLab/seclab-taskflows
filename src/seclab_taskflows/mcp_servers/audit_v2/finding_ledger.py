@@ -63,8 +63,10 @@ from .finding_ledger_models import (
     PUBLIC_BASIS_CWE_AND_LOCATION,
     UPSTREAM_STATUSES,
     Base,
+    ClusterMember,
     ContestVerdict,
     Finding,
+    FindingCluster,
     ReproductionAttempt,
     ReproductionEffect,
     TargetVersion,
@@ -489,6 +491,85 @@ def summarise_reproduction(attempts, effects_by_attempt, versions) -> dict:
     return {TARGET_AUDITED_COMMIT: audited, TARGET_LATEST_RELEASE: release}
 
 
+# A cluster member must be a finding the contest upheld.
+CLUSTERABLE_STATES = (STATE_CONFIRMED, STATE_REPRODUCED)
+# The preconditions that decide whether one reproduction can stand for another.
+REACHABILITY_FIELDS = ("required_access", "default_reachable", "required_config")
+
+
+def _reachability_differences(member, representative) -> list[str]:
+    """Which preconditions differ between a variant and its representative."""
+    return [
+        name
+        for name in REACHABILITY_FIELDS
+        if (getattr(member, name) or "").strip().lower()
+        != (getattr(representative, name) or "").strip().lower()
+    ]
+
+
+def _cluster_views(session, repo) -> tuple[dict, list]:
+    """Per-finding cluster roles and the repo's clusters, derived from current state.
+
+    A cluster whose upheld members drop below two (because one was later
+    rejected) is reported as inactive, and its members are treated as
+    unclustered: nothing they share is left to stand for anything.
+    """
+    clusters = session.query(FindingCluster).filter_by(repo=repo).order_by(FindingCluster.id).all()
+    members = session.query(ClusterMember).filter_by(repo=repo).all()
+    findings = {f.id: f for f in session.query(Finding).filter_by(repo=repo)}
+    by_finding: dict[int, dict] = {}
+    out = []
+    for cluster in clusters:
+        ids = sorted(m.finding_id for m in members if m.cluster_id == cluster.id)
+        upheld = [i for i in ids if i in findings and findings[i].state in CLUSTERABLE_STATES]
+        representative = findings.get(cluster.representative_id)
+        active = len(upheld) >= 2 and cluster.representative_id in upheld
+        entries = []
+        for finding_id in ids:
+            finding = findings.get(finding_id)
+            if finding is None:
+                continue
+            is_representative = finding_id == cluster.representative_id
+            differs = [] if is_representative or representative is None else _reachability_differences(finding, representative)
+            role = "representative" if is_representative else "variant"
+            entry = {
+                "finding_id": finding_id,
+                "title": finding.title,
+                "component": finding.component,
+                "state": finding.state,
+                "role": role,
+                "differs_from_representative": differs,
+                # A variant is reproduced on its own only when its
+                # preconditions differ; otherwise the representative's
+                # reproduction stands for it.
+                "reproduce_separately": (not active) or is_representative or bool(differs),
+            }
+            entries.append(entry)
+            if active:
+                by_finding[finding_id] = {
+                    "cluster_id": cluster.id,
+                    "cluster_role": role,
+                    "reproduce_separately": entry["reproduce_separately"],
+                }
+        out.append(
+            {
+                "cluster_id": cluster.id,
+                "root_cause": cluster.root_cause,
+                "fix": cluster.fix,
+                "representative_id": cluster.representative_id,
+                "model": cluster.model,
+                "active": active,
+                "members": entries,
+            }
+        )
+    return by_finding, out
+
+
+def _with_cluster(data, cluster_view) -> dict:
+    view = cluster_view or {"cluster_id": None, "cluster_role": "", "reproduce_separately": True}
+    return {**data, **view}
+
+
 class InvalidLedgerValueError(ValueError):
     """Raised when a caller supplies a value outside an allowed set."""
 
@@ -669,6 +750,8 @@ class FindingLedgerBackend:
                 TargetVersion.__table__,
                 UpstreamContext.__table__,
                 UpstreamAdvisory.__table__,
+                FindingCluster.__table__,
+                ClusterMember.__table__,
             ],
             # Columns added after the first release of the ledger. Attempts
             # recorded before per-version reproduction all ran against the
@@ -1194,6 +1277,72 @@ class FindingLedgerBackend:
         return f"Recorded {outcome} reproduction attempt at {at} for finding {finding_id}"
 
     @normalizes_repo
+    def record_cluster(self, repo, finding_ids, representative_id, root_cause, fix, model=""):
+        """Record that distinct findings share one defect one fix would close.
+
+        The ledger checks what it can: at least two distinct findings, all in
+        this repo, all upheld by the contest (confirmed or reproduced), none
+        already in a cluster, and a representative among them. Whether they
+        really share a defect is the proposer's claim, stated in
+        ``root_cause`` and ``fix`` for a reviewer to check. Members' states
+        are never changed.
+        """
+        try:
+            ids = _unique(int(i) for i in (finding_ids or []))
+            representative_id = int(representative_id or 0)
+        except (TypeError, ValueError):
+            return "finding_ids and representative_id must be finding id integers"
+        if len(ids) < 2:
+            return "A cluster needs at least two distinct findings"
+        representative_id = representative_id or ids[0]
+        if representative_id not in ids:
+            return f"The representative {representative_id} must be one of the members {ids}"
+        if not (root_cause or "").strip() or not (fix or "").strip():
+            return "A cluster needs the shared root_cause and the one fix that would close every member"
+        with Session(self.engine) as session:
+            problems = []
+            for finding_id in ids:
+                finding = session.get(Finding, finding_id)
+                if finding is None:
+                    problems.append(f"no finding {finding_id}")
+                elif finding.repo != repo:
+                    problems.append(f"finding {finding_id} belongs to {finding.repo!r}")
+                elif finding.state not in CLUSTERABLE_STATES:
+                    problems.append(
+                        f"finding {finding_id} is {finding.state!r}; only "
+                        f"{' or '.join(CLUSTERABLE_STATES)} findings can be clustered"
+                    )
+            taken = {
+                m.finding_id: m.cluster_id
+                for m in session.query(ClusterMember).filter(ClusterMember.finding_id.in_(ids))
+            }
+            problems.extend(f"finding {f} is already in cluster {c}" for f, c in sorted(taken.items()))
+            if problems:
+                return "Cluster not recorded: " + "; ".join(problems)
+            cluster = FindingCluster(
+                repo=repo,
+                root_cause=root_cause.strip(),
+                fix=fix.strip(),
+                representative_id=representative_id,
+                model=model or "",
+            )
+            session.add(cluster)
+            session.flush()
+            for finding_id in ids:
+                session.add(ClusterMember(cluster_id=cluster.id, finding_id=finding_id, repo=repo))
+            session.commit()
+            cluster_id = cluster.id
+        return (
+            f"Recorded cluster {cluster_id} of findings {', '.join(map(str, ids))} with "
+            f"representative {representative_id}; member states are unchanged"
+        )
+
+    @normalizes_repo
+    def get_clusters(self, repo):
+        with Session(self.engine) as session:
+            return _cluster_views(session, repo)[1]
+
+    @normalizes_repo
     def record_target_versions(
         self,
         repo,
@@ -1338,6 +1487,8 @@ class FindingLedgerBackend:
                     ReproductionAttempt.finding_id.in_(ids)
                 ).delete(synchronize_session=False)
             session.query(Finding).filter_by(repo=repo).delete()
+            session.query(ClusterMember).filter_by(repo=repo).delete()
+            session.query(FindingCluster).filter_by(repo=repo).delete()
             # The versions and upstream context belong to the run being
             # cleared: the next run fetches the source again and resolves its
             # own.
@@ -1357,12 +1508,16 @@ class FindingLedgerBackend:
                 query = query.filter_by(state=state)
             findings = query.all()
             views = self._reproduction_views(session, repo, [f.id for f in findings])
+            clusters = _cluster_views(session, repo)[0]
             return [
-                {
-                    **finding_to_dict(f),
-                    "demonstrated_effects": views[f.id]["demonstrated_effects"],
-                    "reproduction_results": views[f.id]["reproduction_results"],
-                }
+                _with_cluster(
+                    {
+                        **finding_to_dict(f),
+                        "demonstrated_effects": views[f.id]["demonstrated_effects"],
+                        "reproduction_results": views[f.id]["reproduction_results"],
+                    },
+                    clusters.get(f.id),
+                )
                 for f in findings
             ]
 
@@ -1371,7 +1526,9 @@ class FindingLedgerBackend:
             finding = session.get(Finding, finding_id)
             if finding is None:
                 return None
-            data = finding_to_dict(finding)
+            data = _with_cluster(
+                finding_to_dict(finding), _cluster_views(session, finding.repo)[0].get(finding_id)
+            )
             data["verdicts"] = [
                 verdict_to_dict(v)
                 for v in session.query(ContestVerdict).filter_by(finding_id=finding_id).all()
@@ -1738,6 +1895,39 @@ def get_capture(
     if record is None:
         return f"No capture with id {capture_id}"
     return json.dumps(record)
+
+
+@mcp.tool()
+def record_cluster(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+    finding_ids: list[int] = Field(description="Two or more confirmed or reproduced findings that share one defect"),
+    representative_id: int = Field(
+        description="The member to reproduce for the cluster: the most direct path to the shared defect"
+    ),
+    root_cause: str = Field(description="The one defect every member reaches, with its location"),
+    fix: str = Field(description="The single change that would close every member"),
+    model: str = Field(description="Label of the model proposing the cluster", default=""),
+):
+    """Record that distinct findings share one defect, so one fix would close them all.
+
+    The ledger checks the members exist, belong to this repo, are confirmed or
+    reproduced and are in no other cluster. It never changes their states. A
+    variant whose preconditions match the representative's is not reproduced
+    on its own; one whose preconditions differ still is.
+    """
+    return backend.record_cluster(
+        process_repo(owner, repo), finding_ids, representative_id, root_cause, fix, model
+    )
+
+
+@mcp.tool()
+def get_clusters(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+):
+    """Get the repo's root-cause clusters, with each member's role, state and whether it is reproduced on its own."""
+    return json.dumps(backend.get_clusters(process_repo(owner, repo)))
 
 
 @mcp.tool()

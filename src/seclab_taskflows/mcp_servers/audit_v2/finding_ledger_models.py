@@ -375,3 +375,35 @@ class UpstreamAdvisory(Base):
     packages: Mapped[str] = mapped_column(Text, default="[]")
     vulnerable_functions: Mapped[str] = mapped_column(Text, default="[]")
     published_at: Mapped[str] = mapped_column(default="")
+
+
+class FindingCluster(Base):
+    """Distinct findings that share one defect, so one fix would close them all.
+
+    A model proposes a cluster; the ledger checks every member exists, belongs
+    to the repo, is confirmed or reproduced and is in no other cluster. A
+    cluster never changes a member's state: it only says that reproducing the
+    representative stands for variants with the same preconditions, and that
+    the report should present them as one defect.
+    """
+
+    __tablename__ = "finding_cluster"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    repo: Mapped[str] = mapped_column(index=True)
+    root_cause: Mapped[str] = mapped_column(Text)
+    fix: Mapped[str] = mapped_column(Text)
+    representative_id: Mapped[int]
+    model: Mapped[str] = mapped_column(default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class ClusterMember(Base):
+    """One finding's membership in a cluster. A finding is in at most one."""
+
+    __tablename__ = "cluster_member"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    cluster_id = Column(Integer, ForeignKey("finding_cluster.id", ondelete="CASCADE"))
+    finding_id: Mapped[int] = mapped_column(unique=True)
+    repo: Mapped[str] = mapped_column(index=True)

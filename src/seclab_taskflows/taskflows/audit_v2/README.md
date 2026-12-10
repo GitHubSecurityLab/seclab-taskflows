@@ -271,6 +271,41 @@ The integrity chain protects against a model forging or editing evidence and
 against accidents. It is not a defence against someone who can write to the
 data directory.
 
+## Root-cause clusters
+
+The hunt's dedup folds findings on the same path. Distinct findings can still
+share one defect: the same unsafe helper reached from several components, or
+the same missing check copied into sibling handlers. One fix closes all of
+them, so they should be reproduced once and reported once.
+
+The last tasks of the contest stage group them. Clustering runs there, after
+adjudication and before reproduction, because only confirmed findings are
+worth grouping and grouping has to happen before reproduction to save the
+repeated runs. A model proposes each cluster with `record_cluster`, naming
+the members, a representative, the shared `root_cause` and the one `fix`. The
+ledger checks:
+
+- at least two distinct findings, all in this repo;
+- every member is `confirmed` or `reproduced`, so the contest upheld it;
+- no member is already in another cluster;
+- the representative is a member.
+
+A cluster never changes a member's state; each member keeps its own
+locations, verdicts and `proposed_by`. What the ledger derives from it, in
+code, is `reproduce_separately`: true for the representative, and for any
+variant whose `required_access`, `default_reachable` or `required_config`
+differs from the representative's; false for a variant with the same
+preconditions. The reproduce fan-out iterates only findings marked true, so
+a cluster is run once unless its variants differ in reachability. A cluster
+whose upheld members fall below two (one was later rejected) is reported as
+inactive, and its members go back to being reproduced on their own.
+`get_findings` and `get_finding` carry `cluster_id`, `cluster_role` and
+`reproduce_separately`, and `get_clusters` lists each cluster with its
+members.
+
+The report gives each cluster one section, listing the representative and
+every variant with how it was reproduced.
+
 ## Upstream status at audit time
 
 A finding is wasted if the bug is already public, or fixed and released, by
@@ -443,7 +478,7 @@ Useful variants:
 | --- | --- | --- |
 | `survey` | Fetches the source, records the project's own security statements and what is already public upstream (both from code), decomposes it into components, maps where untrusted data enters each one | populates the v2 survey store; records upstream context in the ledger |
 | `hunt` | Three model families hunt each component in parallel, then a dedup pass folds convergent findings | creates `candidate`s, some `duplicate` |
-| `contest` | Prosecution, defense, adjudication, with the project's security statements and published advisories as citable evidence | `candidate` → `confirmed` or `rejected`; `already_public` and `documented_by_design` recorded |
+| `contest` | Prosecution, defense, adjudication, with the project's security statements and published advisories as citable evidence; then groups confirmed findings that one fix would close | `candidate` → `confirmed` or `rejected`; `already_public` and `documented_by_design` recorded; root-cause clusters recorded |
 | `reproduce` | Resolves the audited commit and latest release, builds and runs the target in a container, drives the path with a control case first, then a benign marker to show the flow reaches the sink; findings that reproduce are then tried against the latest release | `confirmed` → `reproduced`; per-version results and demonstrated effects recorded |
 | `report` | Writes the report, stating demonstrated effects and per-version results only as the ledger records them, listing already-public and documented-by-design findings separately, then verifies every claim in it against the ledger | read-only |
 

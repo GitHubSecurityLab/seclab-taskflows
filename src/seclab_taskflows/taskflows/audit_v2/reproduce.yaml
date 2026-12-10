@@ -20,6 +20,12 @@ globals:
 # fighting over ports, files and processes. Reproduction is the expensive,
 # careful stage; doing it one finding at a time is the right trade.
 #
+# A root-cause cluster is reproduced through its representative: a variant
+# whose preconditions match the representative's is not run again, because the
+# same defect under the same conditions gives the same answer. The ledger
+# derives `reproduce_separately` from the recorded preconditions, and the
+# fan-out iterates only the findings it marks.
+#
 # Reproduction runs against two versions. The audited commit comes first and
 # is the only one that can promote a finding, because it is the code every
 # earlier stage read. Findings that reproduce there are then run against the
@@ -77,15 +83,18 @@ taskflow:
             vuln_class: {type: string}
             required_access: {type: string}
             required_config: {type: string}
-          required: [finding_id, repo, component, title, vuln_class]
+            cluster_id: {type: [integer, "null"]}
+            cluster_role: {type: string}
+            reproduce_separately: {type: boolean}
+          required: [finding_id, repo, component, title, vuln_class, reproduce_separately]
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger
 
   - task:
-      if: "outputs.confirmed | length > 0"
+      if: "outputs.confirmed | selectattr('reproduce_separately') | list | length > 0"
       must_complete: false
       repeat_prompt: true
-      over: "outputs.confirmed"
+      over: "outputs.confirmed | selectattr('reproduce_separately') | list"
       model: reproduction
       max_steps: 250
       name: reproduce finding at the audited commit
@@ -104,6 +113,14 @@ taskflow:
         {{ result.repo }}, in the component {{ result.component }}:
 
         {{ result.title }} ({{ result.vuln_class }})
+        {% if result.cluster_role == 'representative' %}
+
+        This finding represents root-cause cluster {{ result.cluster_id }}.
+        Call `get_clusters` to read the shared defect and its variants. Your
+        reproduction of this path stands for the variants with the same
+        preconditions, so reproduce this one as you would any other; do not
+        try the variants here.
+        {% endif %}
 
         Call `get_finding` for id {{ result.finding_id }} to read its source,
         sink, flow, locations and hypothesis, along with the adjudicator's
@@ -276,7 +293,9 @@ taskflow:
         with their `demonstrated_effects` and, from `reproduction_results`,
         the result at the audited commit and at the latest release. Then list
         the findings still in state `confirmed` together with why their
-        reproduction attempt did not succeed. Report only what those fields
+        reproduction attempt did not succeed, and, separately, the cluster
+        variants that were not run on their own because the representative's
+        reproduction stands for them (from `get_clusters`). Report only what those fields
         say.
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger

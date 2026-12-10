@@ -48,6 +48,8 @@ taskflow:
             reproduction_results: {type: object}
             already_public: {type: array, items: {type: object}}
             documented_by_design: {type: array, items: {type: object}}
+            cluster_id: {type: [integer, "null"]}
+            cluster_role: {type: string}
           required: [finding_id, component, title, vuln_class, state]
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger
@@ -96,6 +98,9 @@ taskflow:
         {% for f in outputs.findings %}
         - id {{ f.finding_id }} [{{ f.state }}]
           ({{ f.component }}, {{ f.vuln_class }}): {{ f.title }}
+        {% if f.cluster_id %}
+          cluster {{ f.cluster_id }} ({{ f.cluster_role }})
+        {% endif %}
         {% if f.already_public %}
           already public: {{ f.already_public | map(attribute='advisory_id') | join(', ') }}
         {% endif %}
@@ -115,6 +120,15 @@ taskflow:
         reproduction attempts, per-version results and references. Call
         `get_upstream_context` once for the repo. Do not write about a finding
         you have not read.
+
+        Findings that share a `cluster_id` are one defect. Call
+        `get_clusters` for the repo, and wherever this report would list such
+        findings, give them one section per cluster instead, headed by the
+        cluster's root cause and fix. List the representative and every
+        variant in it with its component, locations, state, and how it was
+        reproduced: on its own, or through the representative's reproduction
+        because its preconditions match (`reproduce_separately` is false).
+        Never present two members of one cluster as separate defects.
 
         A finding whose `already_public` list is not empty is already covered
         by a published advisory. It belongs in "Already public" and nowhere

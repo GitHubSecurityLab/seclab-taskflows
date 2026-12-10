@@ -23,6 +23,13 @@ globals:
 # joined by `finding_id`. That join is authoritative, whereas correlating three
 # fan-outs by branch index would silently mispair arguments if any branch
 # failed.
+#
+# The stage ends by clustering what survived. The hunt's dedup only folds
+# findings on the same path; this groups distinct confirmed findings that
+# reach one defect, so reproduction runs once per defect and the report
+# presents one defect once. It runs here, after adjudication and before
+# reproduction: only confirmed findings are worth grouping, and grouping has to
+# happen before reproduction to save the repeated runs.
 taskflow:
   - task:
       id: candidates
@@ -222,6 +229,81 @@ taskflow:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger
 
   - task:
+      id: upheld
+      must_complete: true
+      exclude_from_context: true
+      max_steps: 5
+      model: general_tasks
+      name: fetch confirmed findings
+      description: Publish the confirmed findings as a typed output.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Call `get_findings` once for the repo {{ globals.repo }} with state
+        `confirmed` and return its result. Make no other tool calls.
+      outputs:
+        type: array
+        items:
+          type: object
+          properties:
+            finding_id: {type: integer}
+            component: {type: string}
+            title: {type: string}
+            vuln_class: {type: string}
+            sink: {type: string}
+            cwe: {type: array, items: {type: string}}
+            required_access: {type: string}
+            default_reachable: {type: string}
+            cluster_id: {type: [integer, "null"]}
+          required: [finding_id, component, title, vuln_class]
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  - task:
+      if: "outputs.upheld | length > 1"
+      must_complete: false
+      model: adjudication
+      max_steps: 80
+      name: cluster by root cause
+      description: Group confirmed findings that one fix would close.
+      agents:
+        - seclab_taskflows.personalities.finding_adjudicator
+      user_prompt: |
+        {% include 'seclab_taskflows.prompts.audit_v2.engagement' %}
+
+        These findings in {{ globals.repo }} survived the contest:
+
+        {% for f in outputs.upheld %}
+        - id {{ f.finding_id }} ({{ f.component }}, {{ f.vuln_class }}): {{ f.title }}
+          sink: {{ f.sink | default('') }}; cwe: {{ f.cwe | default([]) | join(', ') }}{{ '; already in cluster ' ~ f.cluster_id if f.cluster_id else '' }}
+        {% endfor %}
+
+        Find the ones that share a single defect, so that one fix would close
+        all of them: the same unsafe helper reached from several components,
+        the same missing check copied into sibling handlers, the same
+        misconfigured parser used in several places. Call `get_finding` for
+        each candidate grouping and read the code at /workspace until you can
+        name the shared defect's location and the change that fixes it.
+
+        Do not group findings that merely share a vulnerability class or a
+        CWE. Two path traversals in unrelated code are two defects. When you
+        are not sure one fix closes them all, leave them apart; an unclustered
+        finding loses nothing.
+
+        For each group, call `record_cluster` with the member ids, the
+        `root_cause` (what is wrong and where), the `fix` (the one change that
+        closes every member), and a `representative_id`: the member with the
+        most direct path from the least privileged entry point. The ledger
+        refuses a finding that is not confirmed or is already in a cluster, and
+        never changes a member's state. A variant whose preconditions differ
+        from the representative's is still reproduced on its own.
+
+        {% include 'seclab_taskflows.prompts.audit_v2.evidence_rules' %}
+      toolboxes:
+        - seclab_taskflows.toolboxes.container_shell_source_access
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  - task:
       must_complete: true
       model: general_tasks
       max_steps: 20
@@ -235,6 +317,8 @@ taskflow:
         with the reason they were rejected. Mark every finding whose
         `already_public` list is not empty with its advisory ids, and every
         finding whose `documented_by_design` list is not empty with the
-        statement paths. Report only what those fields say.
+        statement paths. Then call `get_clusters` and list each active
+        cluster's root cause with its representative and variants. Report only
+        what those fields say.
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_finding_ledger

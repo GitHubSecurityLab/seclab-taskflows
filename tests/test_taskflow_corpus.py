@@ -66,6 +66,11 @@ _FINDING = {
     "required_access": "unauthenticated",
     "default_reachable": "no",
     "proposed_by": "hunt_gpt",
+    "sink": "open()",
+    "cwe": ["CWE-22"],
+    "cluster_id": 1,
+    "cluster_role": "representative",
+    "reproduce_separately": True,
     "demonstrated_effects": ["reachability_only"],
     "already_public": [
         {
@@ -110,6 +115,7 @@ _OUTPUTS = {
     "candidates": [_FINDING],
     "raw_candidates": [_FINDING],
     "confirmed": [_FINDING],
+    "upheld": [_FINDING],
     "reproduced": [_FINDING],
     "findings": [_FINDING],
     "versions": {
@@ -268,7 +274,8 @@ def test_audit_v2_over_targets_are_produced_by_an_earlier_task() -> None:
         for index, step in enumerate(taskflow.taskflow):
             task = step.task
             if task.over and task.over.startswith("outputs."):
-                name = task.over.removeprefix("outputs.").split(".")[0].strip("\"' ")
+                # The expression may filter the output, e.g. `outputs.x | selectattr(...)`.
+                name = re.match(r"outputs\.(\w+)", task.over).group(1)
                 assert name in produced, (
                     f"{dotted}[{index}] iterates outputs.{name}, "
                     f"which no earlier task publishes (published so far: {sorted(produced)})"
@@ -367,6 +374,7 @@ def test_finding_outputs_match_what_the_ledger_returns() -> None:
     tools = AvailableTools()
     for dotted, task_id in (
         ("seclab_taskflows.taskflows.audit_v2.contest", "candidates"),
+        ("seclab_taskflows.taskflows.audit_v2.contest", "upheld"),
         ("seclab_taskflows.taskflows.audit_v2.reproduce", "confirmed"),
         ("seclab_taskflows.taskflows.audit_v2.reproduce", "reproduced"),
         ("seclab_taskflows.taskflows.audit_v2.report", "findings"),
@@ -420,3 +428,20 @@ def test_audit_v2_shell_steps_run_real_modules() -> None:
             assert "AUDIT_V2_REPO" in task.env, f"{where}: shell step is not told which repo"
             seen += len(modules)
     assert seen >= 2
+
+
+def test_reproduction_skips_variants_their_representative_stands_for() -> None:
+    """The reproduce fan-out runs a cluster once unless a variant's preconditions differ."""
+    tools = AvailableTools()
+    taskflow = tools.get_taskflow("seclab_taskflows.taskflows.audit_v2.reproduce")
+    (fan_out,) = [s.task for s in taskflow.taskflow if "confirmed" in (s.task.over or "")]
+    confirmed = [
+        {**_FINDING, "finding_id": 1, "cluster_role": "representative", "reproduce_separately": True},
+        {**_FINDING, "finding_id": 2, "cluster_role": "variant", "reproduce_separately": False},
+        {**_FINDING, "finding_id": 3, "cluster_role": "variant", "reproduce_separately": True},
+        {**_FINDING, "finding_id": 4, "cluster_id": None, "cluster_role": "", "reproduce_separately": True},
+    ]
+    selected = evaluate_expression(
+        fan_out.over, tools, globals_dict={}, inputs_dict={}, outputs_dict={**_OUTPUTS, "confirmed": confirmed}
+    )
+    assert [f["finding_id"] for f in selected] == [1, 3, 4]

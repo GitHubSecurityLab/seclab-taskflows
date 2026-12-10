@@ -675,6 +675,100 @@ class TestCapturedEvidence:
         assert summary["stdout_omitted"] > 0
 
 
+class TestClusters:
+    """Clusters group distinct upheld findings by defect, and never change their states."""
+
+    def _upheld(self, ledger, component, **preconditions):
+        finding_id = _contested_finding(ledger, component=component)
+        _confirm(ledger, finding_id, "reachable", **preconditions)
+        return finding_id
+
+    def test_a_cluster_records_roles_without_changing_states(self, ledger):
+        a = self._upheld(ledger, "src/api")
+        b = self._upheld(ledger, "src/admin")
+        c = self._upheld(ledger, "src/batch", required_access="authenticated")
+
+        message = ledger.record_cluster(REPO, [a, b, c], b, "unchecked join in files.safe_path()", "normalise in safe_path()")
+
+        assert "member states are unchanged" in message
+        (cluster,) = ledger.get_clusters(REPO)
+        assert cluster["active"] is True
+        assert cluster["representative_id"] == b
+        roles = {m["finding_id"]: (m["role"], m["reproduce_separately"]) for m in cluster["members"]}
+        # Same preconditions as the representative: its reproduction stands for this one.
+        assert roles[a] == ("variant", False)
+        assert roles[b] == ("representative", True)
+        # Different preconditions: reproduced on its own.
+        assert roles[c] == ("variant", True)
+        assert {m["finding_id"]: m["differs_from_representative"] for m in cluster["members"]}[c] == [
+            "required_access"
+        ]
+        findings = {f["finding_id"]: f for f in ledger.get_findings(REPO)}
+        assert all(f["state"] == STATE_CONFIRMED for f in findings.values())
+        assert findings[a]["cluster_id"] == cluster["cluster_id"]
+        assert findings[a]["reproduce_separately"] is False
+        assert ledger.get_finding(b)["cluster_role"] == "representative"
+
+    def test_reproducing_the_representative_promotes_only_it(self, ledger):
+        a = self._upheld(ledger, "src/api")
+        b = self._upheld(ledger, "src/admin")
+        ledger.record_cluster(REPO, [a, b], a, "shared helper", "fix the helper")
+
+        _reproduce(ledger, a)
+
+        assert ledger.get_finding(a)["state"] == STATE_REPRODUCED
+        assert ledger.get_finding(b)["state"] == STATE_CONFIRMED
+
+    @pytest.mark.parametrize(
+        "problem",
+        ["one-member", "unknown", "candidate", "other-repo", "already-clustered", "foreign-representative", "no-fix"],
+    )
+    def test_an_invalid_cluster_is_refused(self, ledger, problem):
+        a = self._upheld(ledger, "src/api")
+        b = self._upheld(ledger, "src/admin")
+        members, representative, fix = [a, b], a, "fix the helper"
+        if problem == "one-member":
+            members = [a, a]
+        elif problem == "unknown":
+            members = [a, 9999]
+        elif problem == "candidate":
+            members = [a, _add_finding(ledger, component="src/cli")]
+        elif problem == "other-repo":
+            members = [a, _add_finding(ledger, repo="acme/other")]
+        elif problem == "already-clustered":
+            ledger.record_cluster(REPO, [a, b], a, "shared helper", "fix the helper")
+            members = [a, self._upheld(ledger, "src/cli")]
+        elif problem == "foreign-representative":
+            representative = self._upheld(ledger, "src/cli")
+        elif problem == "no-fix":
+            fix = " "
+
+        before = len(ledger.get_clusters(REPO))
+        message = ledger.record_cluster(REPO, members, representative, "shared helper", fix)
+
+        assert not message.startswith("Recorded")
+        assert len(ledger.get_clusters(REPO)) == before
+
+    def test_a_cluster_whose_member_is_later_rejected_stops_standing_for_it(self, ledger):
+        a = self._upheld(ledger, "src/api")
+        b = self._upheld(ledger, "src/admin")
+        ledger.record_cluster(REPO, [a, b], a, "shared helper", "fix the helper")
+
+        ledger.adjudicate_finding(REPO, b, "not_exploitable", "second look: validated upstream")
+
+        (cluster,) = ledger.get_clusters(REPO)
+        assert cluster["active"] is False
+        assert ledger.get_finding(a)["cluster_id"] is None
+        assert ledger.get_finding(a)["reproduce_separately"] is True
+
+    def test_clusters_are_cleared_with_the_repo(self, ledger):
+        a = self._upheld(ledger, "src/api")
+        b = self._upheld(ledger, "src/admin")
+        ledger.record_cluster(REPO, [a, b], a, "shared helper", "fix the helper")
+        ledger.clear_findings_for_repo(REPO)
+        assert ledger.get_clusters(REPO) == []
+
+
 class TestReproductionTargets:
     """Per-version results are recorded, and only the audited commit promotes."""
 
@@ -1364,6 +1458,8 @@ class TestServerWiring:
             "merge_duplicate_finding",
             "store_reproduction_attempt",
             "get_capture",
+            "record_cluster",
+            "get_clusters",
             "get_upstream_context",
             "get_security_statements",
             "get_ledger_summary",
