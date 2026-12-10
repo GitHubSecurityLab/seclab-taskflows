@@ -18,6 +18,9 @@ toolbox YAML's ``server_params.env`` block):
 - ``CONTAINER_TIMEOUT`` — default per-command timeout in seconds (default 30).
 - ``CONTAINER_PERSIST`` — reuse a deterministic container across runs when truthy.
 - ``CONTAINER_PERSIST_KEY`` — extra key to distinguish persistent containers.
+  A persistent container started under a key is also labelled
+  ``seclab-taskflows.persist-key=<key>``, so whoever chose the key can find and
+  remove exactly those containers.
 - ``CONTAINER_NETWORK`` — Docker network for the container. Defaults to
   ``none`` so the container is egress-locked. Set it to ``bridge``, ``host``, or
   a user-defined network to enable networking.
@@ -54,6 +57,7 @@ import logging
 import os
 import subprocess
 import uuid
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastmcp import FastMCP
@@ -110,6 +114,7 @@ _SUPPORTED_TRANSPORTS = ("stdio", "http", "streamable-http", "sse")
 
 _DEFAULT_WORKDIR = "/workspace"
 _DOCKER_TIMEOUT = 30
+PERSIST_KEY_LABEL = "seclab-taskflows.persist-key"
 
 
 def _persistent_name() -> str:
@@ -201,6 +206,10 @@ def _start_container() -> str:
     cmd = ["docker", "run", "-d", "--name", name, "--network", CONTAINER_NETWORK]
     if not CONTAINER_PERSIST:
         cmd.append("--rm")
+    elif CONTAINER_PERSIST_KEY:
+        # The name is a hash and cannot be matched by key, so the label is the
+        # only way a caller can scope cleanup to the containers it caused.
+        cmd += ["--label", f"{PERSIST_KEY_LABEL}={CONTAINER_PERSIST_KEY}"]
     if CONTAINER_WORKSPACE:
         cmd += ["-v", f"{CONTAINER_WORKSPACE}:/workspace:{CONTAINER_WORKSPACE_MOUNT_MODE}"]
     cmd += [CONTAINER_IMAGE, "tail", "-f", "/dev/null"]
@@ -240,6 +249,49 @@ def _stop_container() -> None:
 atexit.register(_stop_container)
 
 
+@dataclass
+class ExecResult:
+    """What one command produced. ``returncode`` is None when it timed out."""
+
+    stdout: str
+    stderr: str
+    returncode: int | None
+    timed_out: bool
+
+
+def ensure_container() -> str:
+    """Start the managed container if needed and return its name.
+
+    Raises RuntimeError when the container cannot be started.
+    """
+    global _container_name
+    if _container_name is None:
+        _container_name = _start_container()
+    return _container_name
+
+
+def exec_in_container(
+    command: str,
+    timeout: int = CONTAINER_TIMEOUT,
+    workdir: str = _DEFAULT_WORKDIR,
+    errors: str | None = None,
+) -> ExecResult:
+    """Run *command* in the managed container and return its streams separately.
+
+    This is the execution path behind ``container_shell_exec``, exposed so a
+    server that wraps this one (for example to record what ran) executes
+    commands exactly the same way. ``errors`` is passed to the output decoder.
+    """
+    name = ensure_container()
+    cmd = ["docker", "exec", "-w", workdir, name, "bash", "-c", command]
+    logging.debug(f"Executing: {' '.join(cmd)}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors=errors)
+    except subprocess.TimeoutExpired:
+        return ExecResult("", "", None, True)
+    return ExecResult(result.stdout or "", result.stderr or "", result.returncode, False)
+
+
 @mcp.tool()
 def container_shell_exec(
     command: Annotated[str, Field(description="Shell command to execute inside the container")],
@@ -247,18 +299,11 @@ def container_shell_exec(
     workdir: Annotated[str, Field(description="Working directory inside the container")] = _DEFAULT_WORKDIR,
 ) -> str:
     """Execute a shell command inside the managed Docker container."""
-    global _container_name
-    if _container_name is None:
-        try:
-            _container_name = _start_container()
-        except RuntimeError as e:
-            return f"Failed to start container: {e}"
-
-    cmd = ["docker", "exec", "-w", workdir, _container_name, "bash", "-c", command]
-    logging.debug(f"Executing: {' '.join(cmd)}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+        result = exec_in_container(command, timeout, workdir)
+    except RuntimeError as e:
+        return f"Failed to start container: {e}"
+    if result.timed_out:
         return f"[exit code: timeout after {timeout}s]"
 
     output = result.stdout

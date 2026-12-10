@@ -447,6 +447,31 @@ class TestPersistentContainer:
             assert len(run_cmds) == 1
             assert "--rm" not in run_cmds[0]
 
+    @pytest.mark.parametrize(
+        ("persist", "key", "expected_label"),
+        [
+            (True, "run-42", f"{cs_mod.PERSIST_KEY_LABEL}=run-42"),
+            (True, "", None),
+            (False, "run-42", None),
+        ],
+    )
+    def test_persist_key_label(self, persist, key, expected_label):
+        """Only a keyed persistent container is labelled, so cleanup by key cannot reach others."""
+        with (
+            patch.object(cs_mod, "CONTAINER_IMAGE", "test-image:latest"),
+            patch.object(cs_mod, "CONTAINER_WORKSPACE", ""),
+            patch.object(cs_mod, "CONTAINER_PERSIST", persist),
+            patch.object(cs_mod, "CONTAINER_PERSIST_KEY", key),
+            patch("subprocess.run", return_value=_make_proc(returncode=1)) as mock_run,
+        ):
+            # docker run "fails" so every call returns the same proc; only the
+            # command line matters here.
+            with pytest.raises(RuntimeError):
+                cs_mod._start_container()
+            run_cmd = next(c[0][0] for c in mock_run.call_args_list if c[0][0][:2] == ["docker", "run"])
+            labels = [run_cmd[i + 1] for i, arg in enumerate(run_cmd) if arg == "--label"]
+            assert labels == ([expected_label] if expected_label else [])
+
     def test_stop_skips_persistent_container(self):
         cs_mod._container_name = "seclab-persist-abc123"
         with (

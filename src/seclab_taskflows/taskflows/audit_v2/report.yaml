@@ -1,0 +1,208 @@
+# SPDX-FileCopyrightText: GitHub, Inc.
+# SPDX-License-Identifier: MIT
+
+seclab-taskflow-agent:
+  filetype: taskflow
+  version: "1.0"
+model_config: seclab_taskflows.configs.model_config_audit_v2
+
+globals:
+  repo:
+
+# Stage 5 of the audit v2 pipeline: write up what the ledger actually supports.
+#
+# The report is drafted with `capture: response`, which stores the model's prose
+# rather than its last tool result, and then a second model reads that draft
+# back out of `outputs.draft` and checks every claim in it against the ledger.
+# Overclaiming is the failure mode that costs an audit its credibility, and it
+# is the one failure a reader cannot detect on their own, so it gets its own
+# check.
+#
+# Neither model types a code location or a line of output. Both write
+# placeholders that the ledger renders from records code made: citations read
+# from the audited archive, and captures recorded when the reproduction ran.
+# The checker submits the report to the ledger, which renders and checks it in
+# code and keeps it only if it passes, and a final shell step checks the kept
+# report again and fails the stage if anything is wrong. A downstream consumer
+# can then use the report without repairing it.
+taskflow:
+  - task:
+      id: findings
+      must_complete: true
+      exclude_from_context: true
+      max_steps: 5
+      model: general_tasks
+      name: fetch findings
+      description: Publish every finding for this repo as a typed output.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Call `get_findings` once for the repo {{ globals.repo }} with no state
+        filter, and return its result. Make no other tool calls.
+      outputs:
+        type: array
+        items:
+          type: object
+          properties:
+            finding_id: {type: integer}
+            component: {type: string}
+            title: {type: string}
+            vuln_class: {type: string}
+            state: {type: string}
+            required_access: {type: string}
+            default_reachable: {type: string}
+            user_interaction: {type: string}
+            proposed_by: {type: string}
+            demonstrated_effects: {type: array, items: {type: string}}
+            reproduction_results: {type: object}
+            already_public: {type: array, items: {type: object}}
+            documented_by_design: {type: array, items: {type: object}}
+            cluster_id: {type: [integer, "null"]}
+            cluster_role: {type: string}
+          required: [finding_id, component, title, vuln_class, state]
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  - task:
+      if: "outputs.findings | length == 0"
+      must_complete: false
+      capture: response
+      model: general_tasks
+      max_steps: 1
+      name: nothing to report
+      description: Explain that the ledger holds no findings for this repo.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Output the following message verbatim and make no tool calls:
+
+        No findings are recorded in the ledger for {{ globals.repo }}, so there
+        is nothing to report yet.
+
+        This happens when the earlier stages have not been run for this
+        repository, or when they ran and recorded nothing worth promoting. Run
+        the survey, hunt and contest stages before reporting, then run this
+        stage again:
+
+          ./scripts/audit_v2/run_audit_v2.sh {{ globals.repo }}
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  - task:
+      id: draft
+      if: "outputs.findings | length > 0"
+      must_complete: false
+      capture: response
+      model: reporting
+      max_steps: 80
+      name: draft report
+      description: Write the audit report from the ledger, with every reference as a placeholder.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Write the security audit report for {{ globals.repo }}.
+
+        The ledger holds these findings:
+
+        {% for f in outputs.findings %}
+        - id {{ f.finding_id }} [{{ f.state }}]
+          ({{ f.component }}, {{ f.vuln_class }}): {{ f.title }}
+        {% if f.cluster_id %}
+          cluster {{ f.cluster_id }} ({{ f.cluster_role }})
+        {% endif %}
+        {% if f.already_public %}
+          already public: {{ f.already_public | map(attribute='advisory_id') | join(', ') }}
+        {% endif %}
+        {% if f.documented_by_design %}
+          documented by design: statement {{ f.documented_by_design | map(attribute='statement_id') | join(', ') }} in {{ f.documented_by_design | map(attribute='path') | unique | join(', ') }}
+        {% endif %}
+        {% if f.reproduction_results is defined and f.state in ('reproduced', 'confirmed') %}
+        {% for target, r in f.reproduction_results | dictsort %}
+          {{ target }} {{ r.version_ref or '(version not recorded)' }}: {{ r.result }}{{ (' (demonstrated: ' ~ (r.demonstrated_effects | join(', ')) ~ ')') if r.demonstrated_effects else '' }}{{ '' if r.code_captured else ' [output not captured by code]' }}
+        {% endfor %}
+        {% endif %}
+        {% endfor %}
+
+        Call `get_finding` for every finding in state `reproduced` or
+        `confirmed`, and for every rejected finding with a non-empty
+        `documented_by_design`, to get its flow, locations, contest verdicts,
+        reproduction attempts, per-version results and references. Call
+        `get_clusters` and `get_upstream_context` once for the repo. Do not
+        write about a finding you have not read.
+
+        For every code location you mention, call `cite_code` with the path
+        and the line range you want to show, and use the citation it returns.
+        For every piece of output, use a capture the finding's reproduction
+        attempts cite; `get_capture` shows you its contents.
+
+        {% include 'seclab_taskflows.prompts.audit_v2.report_format' %}
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  - task:
+      if: "outputs.draft is defined and outputs.draft"
+      must_complete: false
+      model: adjudication
+      max_steps: 80
+      name: check and submit report
+      description: Verify the draft against the ledger, then submit it for the code check.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Below is a draft audit report for {{ globals.repo }}. Check it against
+        the finding ledger, which is the source of truth, then submit it.
+
+        For every finding the draft describes, call `get_finding` and confirm:
+
+        1. The section a finding is in matches its state. Only a `reproduced`
+           finding, or a cluster whose representative is reproduced, is under
+           "Reported findings". A `confirmed` finding is only under "Not
+           reproduced". A finding with a non-empty `already_public` is only
+           under "Already public", and a rejected finding with a non-empty
+           `documented_by_design` only under "Documented by design".
+        2. Each reported entry opens with what an attacker gets, then the
+           cause, then where the evidence is, as the format below requires,
+           and the consequence claims no more than the recorded
+           `demonstrated_effects`; anything beyond them is labelled as not
+           demonstrated.
+        3. The preconditions, CWE ids, per-version results, advisory ids and
+           quoted statements match the ledger, and the draft has added no
+           severity rating, CVSS score or risk ranking of its own.
+        4. Code locations are `[[cite:N]]` or `[[code:N]]` and output is
+           `[[capture:ID]]`. Replace any typed code link, `path:line`
+           reference or pasted output with the placeholder for the citation
+           or capture it should come from, calling `cite_code` where a
+           citation does not exist yet.
+
+        Then call `submit_report` with the corrected report. The ledger renders
+        the placeholders and checks the result in code; if it lists problems,
+        fix every one and submit again until it is accepted. Finally output
+        the rendered report the ledger returned, followed by a short
+        `## Verification notes` section listing every correction you made.
+
+        {% include 'seclab_taskflows.prompts.audit_v2.report_format' %}
+
+        --- DRAFT REPORT ---
+
+        {{ outputs.draft }}
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  # Code, not a model, has the last word. The ledger only keeps a report that
+  # passed its check, and this step checks the kept report again against the
+  # ledger as it is now, writes it to the data directory, and fails the stage
+  # if no report was accepted or if it no longer passes.
+  - task:
+      if: "outputs.findings | length > 0"
+      must_complete: true
+      headless: true
+      name: check report
+      description: Check the accepted report deterministically and write it out.
+      env:
+        AUDIT_V2_REPO: "{{ globals.repo }}"
+        FINDING_LEDGER_DIR: "{{ env('DATA_DIR') }}"
+        REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
+        AUDIT_V2_CAPTURE_DIR: "{{ env('DATA_DIR') }}"
+        LOCAL_GH_DIR: "{{ env('DATA_DIR') }}"
+      run: |
+        python -m seclab_taskflows.mcp_servers.audit_v2.report_check "$AUDIT_V2_REPO"

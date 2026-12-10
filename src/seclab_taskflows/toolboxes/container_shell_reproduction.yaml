@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: GitHub, Inc.
+# SPDX-License-Identifier: MIT
+
+seclab-taskflow-agent:
+  filetype: toolbox
+  version: "1.0"
+
+server_params:
+  kind: stdio
+  command: python
+  # The generic container shell plus a capture of every command, written by
+  # this server to the capture store as it runs. The ledger accepts
+  # reproduction evidence only by reference to those captures.
+  args: ["-m", "seclab_taskflows.mcp_servers.audit_v2.reproduction_shell"]
+  env:
+    CONTAINER_IMAGE: "ghcr.io/githubsecuritylab/seclab-shell-reproduction:latest"
+    # Same checkout the survey and hunt stages read, mounted read-write because
+    # reproduction has to build and run the target rather than just read it.
+    CONTAINER_WORKSPACE: "{{ env('CONTAINER_WORKSPACE', required=False) or env('DATA_DIR') ~ '/repo_under_test' }}"
+    # Pinned rather than read from the environment: an operator who sets
+    # CONTAINER_WORKSPACE_MOUNT_MODE=ro for the read-only toolboxes must not
+    # leave this stage unable to build the target.
+    CONTAINER_WORKSPACE_MOUNT_MODE: "rw"
+    CONTAINER_TIMEOUT: "{{ env('CONTAINER_TIMEOUT', '300') }}"
+    CONTAINER_PERSIST: "{{ env('CONTAINER_PERSIST', 'true') }}"
+    CONTAINER_PERSIST_KEY: "{{ env('CONTAINER_PERSIST_KEY', required=False) }}"
+    CONTAINER_NETWORK: "{{ env('CONTAINER_NETWORK', 'none') }}"
+    # Where captures are written, and what they are about. The repo and the
+    # version come from the reproduce task, never from the model. The capture
+    # store sits in the data directory, outside the workspace mount.
+    AUDIT_V2_CAPTURE_DIR: "{{ env('DATA_DIR') }}"
+    AUDIT_V2_REPO: "{{ env('AUDIT_V2_REPO', required=False) }}"
+    AUDIT_V2_TARGET: "{{ env('AUDIT_V2_TARGET', required=False) }}"
+    LOG_DIR: "{{ env('LOG_DIR') }}"
+
+server_prompt: |
+  ## Container Shell (Reproduction)
+
+  You have an isolated Docker container for *executing* code. The repository
+  under test is mounted at /workspace. This is the only place in the audit
+  where you are allowed to run the target or a proof of concept.
+
+  Available runtimes and tools:
+  - python3 (with venv and dev headers), pip3
+  - node, npm
+  - go
+  - java (headless JRE)
+  - gcc, g++, make (build-essential)
+  - gdb, valgrind, strace        — for memory-safety and crash triage
+  - curl, wget, jq, nc, socat    — for driving network-facing targets
+  - ps, lsof, tree, rg, less     — for inspecting what the target is doing
+
+  The repository under test is mounted read-write at /workspace. If /workspace
+  is empty, say so in your reproduction notes and record the attempt as
+  inconclusive; do not invent a target.
+
+  Networking is disabled by default (`CONTAINER_NETWORK=none`). Loopback still
+  works, so a server you start inside the container is reachable from the same
+  container at 127.0.0.1. If a target genuinely cannot be built without
+  fetching dependencies, say so in your reproduction notes rather than
+  guessing; the operator can rerun with `CONTAINER_NETWORK=bridge`.
+
+  A reproduction is only real if you observed it. Run the target, send the
+  input, and read the actual output, exit code, stack trace, or crash. Never
+  report an outcome you did not see in this container's output.
+
+  Every command is recorded by the tool as a capture: the command, its exit
+  code and its stdout and stderr, under the id the reply starts with. Pass
+  the `finding_id` you are working on with every command. When you record
+  the reproduction you cite capture ids; the ledger reads the output from the
+  captures, so there is no need, and no way, to type it in.

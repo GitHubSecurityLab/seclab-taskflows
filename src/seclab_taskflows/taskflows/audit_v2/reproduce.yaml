@@ -1,0 +1,307 @@
+# SPDX-FileCopyrightText: GitHub, Inc.
+# SPDX-License-Identifier: MIT
+
+seclab-taskflow-agent:
+  filetype: taskflow
+  version: "1.0"
+model_config: seclab_taskflows.configs.model_config_audit_v2
+
+globals:
+  repo:
+
+# Stage 4 of the audit v2 pipeline: stop reasoning about the code and run it.
+#
+# Every stage before this one argues from source. This is the only stage that
+# observes behaviour, and it is the only thing that can tell a real
+# vulnerability apart from a very well-argued misunderstanding.
+#
+# The fan-out is deliberately sequential. All branches of a task share one
+# container process, so running reproductions concurrently would have them
+# fighting over ports, files and processes. Reproduction is the expensive,
+# careful stage; doing it one finding at a time is the right trade.
+#
+# A root-cause cluster is reproduced through its representative: a variant
+# whose preconditions match the representative's is not run again, because the
+# same defect under the same conditions gives the same answer. The ledger
+# derives `reproduce_separately` from the recorded preconditions, and the
+# fan-out iterates only the findings it marks.
+#
+# Reproduction runs against two versions. The audited commit comes first and
+# is the only one that can promote a finding, because it is the code every
+# earlier stage read. Findings that reproduce there are then run against the
+# latest release, when it differs, so the report can say whether shipped code
+# is affected. The container has no network, so the release tree is fetched on
+# the host beforehand, and the ledger records which commit and tag each result
+# belongs to.
+taskflow:
+  - task:
+      id: versions
+      must_complete: true
+      exclude_from_context: true
+      max_steps: 5
+      model: general_tasks
+      name: prepare versions
+      description: Resolve the audited commit and latest release, and fetch the release source.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Call `prepare_latest_release` once for the repo {{ globals.repo }} and
+        return its result. Make no other tool calls.
+      outputs:
+        type: object
+        properties:
+          audited_commit: {type: string}
+          latest_release_tag: {type: string}
+          latest_release_status: {type: string}
+          reason: {type: string}
+        required: [audited_commit, latest_release_tag, latest_release_status, reason]
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_target_versions
+
+  - task:
+      id: confirmed
+      must_complete: true
+      exclude_from_context: true
+      max_steps: 5
+      model: general_tasks
+      name: fetch confirmed findings
+      description: Publish the confirmed findings as a typed output.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Call `get_findings` once for the repo {{ globals.repo }} with state
+        `confirmed` and return its result. Make no other tool calls.
+      outputs:
+        type: array
+        items:
+          type: object
+          properties:
+            finding_id: {type: integer}
+            repo: {type: string}
+            component: {type: string}
+            title: {type: string}
+            vuln_class: {type: string}
+            required_access: {type: string}
+            required_config: {type: string}
+            user_interaction: {type: string}
+            cluster_id: {type: [integer, "null"]}
+            cluster_role: {type: string}
+            reproduce_separately: {type: boolean}
+          required: [finding_id, repo, component, title, vuln_class, reproduce_separately]
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  - task:
+      if: "outputs.confirmed | selectattr('reproduce_separately') | list | length > 0"
+      must_complete: false
+      repeat_prompt: true
+      over: "outputs.confirmed | selectattr('reproduce_separately') | list"
+      model: reproduction
+      max_steps: 250
+      name: reproduce finding at the audited commit
+      description: Validate reachability of each confirmed finding in a container.
+      agents:
+        - seclab_taskflows.personalities.reproduction_engineer
+      env:
+        CONTAINER_TIMEOUT: "600"
+        CONTAINER_PERSIST: "false"
+        AUDIT_V2_REPO: "{{ globals.repo }}"
+        AUDIT_V2_TARGET: "audited_commit"
+      user_prompt: |
+        {% include 'seclab_taskflows.prompts.audit_v2.engagement' %}
+
+        Validate the reachability of finding {{ result.finding_id }} in the repo
+        {{ result.repo }}, in the component {{ result.component }}:
+
+        {{ result.title }} ({{ result.vuln_class }})
+        {% if result.cluster_role == 'representative' %}
+
+        This finding represents root-cause cluster {{ result.cluster_id }}.
+        Call `get_clusters` to read the shared defect and its variants. Your
+        reproduction of this path stands for the variants with the same
+        preconditions, so reproduce this one as you would any other; do not
+        try the variants here.
+        {% endif %}
+
+        Call `get_finding` for id {{ result.finding_id }} to read its source,
+        sink, flow, locations and hypothesis, along with the adjudicator's
+        reasoning for confirming it. You are validating that specific path.
+
+        The adjudicator recorded the conditions this path needs:
+
+        required access: {{ result.required_access | default('unknown') }}
+        required config: {{ result.required_config | default('') | default('none recorded', true) }}
+        user interaction: {{ result.user_interaction | default('unknown', true) }}
+
+        Stand the target up in that configuration. If the path needs a
+        victim's action, perform that action yourself inside the container,
+        as the victim would (open the file, load the page, run the command),
+        and say in `notes` that you did. If a setting is named above,
+        set it before you try the path, otherwise a failure here means nothing:
+        you will have shown that the default build is safe, which nobody
+        disputed. If you find the path needs configuration that is not recorded
+        above, or works without configuration that is, say so in `notes`. The
+        preconditions are part of the claim and correcting them is as useful
+        as the reachability evidence itself.
+
+        The audited commit
+        ({{ outputs.versions.audited_commit or 'commit not recorded' }}) is
+        mounted at /workspace inside the reproduction container. This is the
+        tree every earlier stage read. Work there:
+
+        1. Work out how to build or start this component. Read the README, the
+           build files, the packaging metadata and the test suite. The tests
+           are usually the fastest route to a working invocation of the code
+           the finding points at.
+        2. Get it running.
+        3. Drive the path with an ordinary input first and record what normal
+           looks like. Without that control, the reachability evidence proves
+           nothing.
+        4. Then show reachability, from the entry point the finding names, with
+           a benign, distinctive marker value in the attacker-controlled field:
+           reflect the marker back in a response, error, log line or emitted
+           query; add a lightweight log/print/breakpoint at the sink that fires
+           with your marker; or observe the target's own behaviour naming your
+           marker. Reach the sink; you do not need to exploit it.
+        5. If it does not work the first time, change one thing and try again
+           while you are still learning something from the failures.
+
+        Clean up processes and files you started before you finish, so the next
+        finding starts from a known state.
+
+        Pass `finding_id` {{ result.finding_id }} with every
+        `container_shell_exec` command.
+
+        Then call `store_reproduction_attempt` for finding
+        {{ result.finding_id }} with target `audited_commit`, the outcome, the
+        capture ids of the control run and the marker run, the exact commands
+        you ran in `harness`, your explanation in `notes`, and, if the outcome
+        is `reproduced`, the effects it demonstrated in
+        `demonstrated_effects`.
+        Do not try the latest release here; a later step does that.
+
+        {% include 'seclab_taskflows.prompts.audit_v2.reproduction_rules' %}
+
+        {% include 'seclab_taskflows.prompts.audit_v2.evidence_rules' %}
+      toolboxes:
+        - seclab_taskflows.toolboxes.container_shell_reproduction
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  # Only a finding that reproduced at the audited commit is worth running
+  # against the release: anything else has nothing to compare. The rest read
+  # back from the ledger as not attempted at the release, with the reason.
+  - task:
+      id: reproduced
+      if: "outputs.versions.latest_release_status == 'prepared'"
+      must_complete: true
+      exclude_from_context: true
+      max_steps: 5
+      model: general_tasks
+      name: fetch reproduced findings
+      description: Publish the findings that reproduced at the audited commit.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Call `get_findings` once for the repo {{ globals.repo }} with state
+        `reproduced` and return its result. Make no other tool calls.
+      outputs:
+        type: array
+        items:
+          type: object
+          properties:
+            finding_id: {type: integer}
+            repo: {type: string}
+            component: {type: string}
+            title: {type: string}
+            vuln_class: {type: string}
+            required_access: {type: string}
+            required_config: {type: string}
+            demonstrated_effects: {type: array, items: {type: string}}
+          required: [finding_id, repo, component, title, vuln_class]
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  - task:
+      if: "outputs.reproduced is defined and outputs.reproduced | length > 0"
+      must_complete: false
+      repeat_prompt: true
+      over: "outputs.reproduced"
+      model: reproduction
+      max_steps: 150
+      name: reproduce finding at the latest release
+      description: Check whether each reproduced finding also reproduces in the latest release.
+      agents:
+        - seclab_taskflows.personalities.reproduction_engineer
+      env:
+        CONTAINER_TIMEOUT: "600"
+        CONTAINER_PERSIST: "false"
+        CONTAINER_WORKSPACE: "{{ env('DATA_DIR') }}/repo_latest_release"
+        AUDIT_V2_REPO: "{{ globals.repo }}"
+        AUDIT_V2_TARGET: "latest_release"
+      user_prompt: |
+        {% include 'seclab_taskflows.prompts.audit_v2.engagement' %}
+
+        Finding {{ result.finding_id }} in the repo {{ result.repo }}, in the
+        component {{ result.component }}, has already been reproduced at the
+        audited commit:
+
+        {{ result.title }} ({{ result.vuln_class }})
+
+        Find out whether it also reproduces in the latest release,
+        {{ outputs.versions.latest_release_tag }}, which is mounted at
+        /workspace in a fresh reproduction container. The audited tree is not
+        available here.
+
+        Call `get_finding` for id {{ result.finding_id }}. Its reproduction
+        attempt at the audited commit records the commands that worked in
+        `harness` and cites the captures they produced; `get_capture` returns
+        a capture's output. Start from those commands, adapting them only
+        where the release differs: files may have moved, been renamed or been
+        fixed. Read the release's code at the locations the finding names
+        before you conclude anything. Pass `finding_id`
+        {{ result.finding_id }} with every `container_shell_exec` command.
+
+        Use the same method as at the audited commit: the same preconditions
+        (required access {{ result.required_access | default('unknown') }},
+        required config
+        {{ result.required_config | default('') | default('none recorded', true) }},
+        user interaction {{ result.user_interaction | default('unknown', true) }}),
+        a control run first, then a fresh neutral marker.
+
+        Then call `store_reproduction_attempt` for finding
+        {{ result.finding_id }} with target `latest_release`. Record
+        `reproduced` with the effects this run demonstrated, `not_reproduced`
+        if the release no longer lets the marker reach the sink (say in
+        `notes` what changed, citing the release's code), `inconclusive` if
+        you could not get far enough to tell, or `not_attempted` with the
+        reason if the affected code is absent from the release. The finding's
+        state does not change either way; this result is recorded alongside
+        it.
+
+        {% include 'seclab_taskflows.prompts.audit_v2.reproduction_rules' %}
+
+        {% include 'seclab_taskflows.prompts.audit_v2.evidence_rules' %}
+      toolboxes:
+        - seclab_taskflows.toolboxes.container_shell_reproduction
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger
+
+  - task:
+      must_complete: true
+      model: general_tasks
+      max_steps: 20
+      name: reproduction summary
+      description: Report which findings were validated as reachable.
+      agents:
+        - seclab_taskflow_agent.personalities.assistant
+      user_prompt: |
+        Get the ledger summary for the repo {{ globals.repo }}, then call
+        `get_findings` for the repo. List the findings in state `reproduced`
+        with their `demonstrated_effects` and, from `reproduction_results`,
+        the result at the audited commit and at the latest release. Then list
+        the findings still in state `confirmed` together with why their
+        reproduction attempt did not succeed, and, separately, the cluster
+        variants that were not run on their own because the representative's
+        reproduction stands for them (from `get_clusters`). Report only what those fields
+        say.
+      toolboxes:
+        - seclab_taskflows.toolboxes.audit_v2_finding_ledger

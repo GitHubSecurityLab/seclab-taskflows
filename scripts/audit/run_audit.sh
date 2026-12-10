@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: GitHub, Inc.
 # SPDX-License-Identifier: MIT
 
+# Set SECLAB_SOURCE_REF to a commit SHA, tag or branch to fetch that ref instead of the default branch.
+
 set -e
 
 USE_ADVISORY=false
