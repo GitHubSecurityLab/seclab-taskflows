@@ -8,7 +8,10 @@ seclab-taskflow-agent:
 server_params:
   kind: stdio
   command: python
-  args: ["-m", "seclab_taskflows.mcp_servers.container_shell"]
+  # The generic container shell plus a capture of every command, written by
+  # this server to the capture store as it runs. The ledger accepts
+  # reproduction evidence only by reference to those captures.
+  args: ["-m", "seclab_taskflows.mcp_servers.audit_v2.reproduction_shell"]
   env:
     CONTAINER_IMAGE: "ghcr.io/githubsecuritylab/seclab-shell-reproduction:latest"
     # Same checkout the survey and hunt stages read, mounted read-write because
@@ -22,6 +25,12 @@ server_params:
     CONTAINER_PERSIST: "{{ env('CONTAINER_PERSIST', 'true') }}"
     CONTAINER_PERSIST_KEY: "{{ env('CONTAINER_PERSIST_KEY', required=False) }}"
     CONTAINER_NETWORK: "{{ env('CONTAINER_NETWORK', 'none') }}"
+    # Where captures are written, and what they are about. The repo and the
+    # version come from the reproduce task, never from the model. The capture
+    # store sits in the data directory, outside the workspace mount.
+    AUDIT_V2_CAPTURE_DIR: "{{ env('DATA_DIR') }}"
+    AUDIT_V2_REPO: "{{ env('AUDIT_V2_REPO', required=False) }}"
+    AUDIT_V2_TARGET: "{{ env('AUDIT_V2_TARGET', required=False) }}"
     LOG_DIR: "{{ env('LOG_DIR') }}"
 
 server_prompt: |
@@ -54,3 +63,7 @@ server_prompt: |
   A reproduction is only real if you observed it. Run the target, send the
   input, and read the actual output, exit code, stack trace, or crash. Never
   report an outcome you did not see in this container's output.
+
+  Every command is recorded by the tool as a capture: the command, its exit
+  code and its stdout and stderr, under the id the reply starts with. Pass
+  the `finding_id` you are working on with every command.

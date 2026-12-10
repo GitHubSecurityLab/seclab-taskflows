@@ -57,6 +57,7 @@ import logging
 import os
 import subprocess
 import uuid
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastmcp import FastMCP
@@ -248,6 +249,49 @@ def _stop_container() -> None:
 atexit.register(_stop_container)
 
 
+@dataclass
+class ExecResult:
+    """What one command produced. ``returncode`` is None when it timed out."""
+
+    stdout: str
+    stderr: str
+    returncode: int | None
+    timed_out: bool
+
+
+def ensure_container() -> str:
+    """Start the managed container if needed and return its name.
+
+    Raises RuntimeError when the container cannot be started.
+    """
+    global _container_name
+    if _container_name is None:
+        _container_name = _start_container()
+    return _container_name
+
+
+def exec_in_container(
+    command: str,
+    timeout: int = CONTAINER_TIMEOUT,
+    workdir: str = _DEFAULT_WORKDIR,
+    errors: str | None = None,
+) -> ExecResult:
+    """Run *command* in the managed container and return its streams separately.
+
+    This is the execution path behind ``container_shell_exec``, exposed so a
+    server that wraps this one (for example to record what ran) executes
+    commands exactly the same way. ``errors`` is passed to the output decoder.
+    """
+    name = ensure_container()
+    cmd = ["docker", "exec", "-w", workdir, name, "bash", "-c", command]
+    logging.debug(f"Executing: {' '.join(cmd)}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors=errors)
+    except subprocess.TimeoutExpired:
+        return ExecResult("", "", None, True)
+    return ExecResult(result.stdout or "", result.stderr or "", result.returncode, False)
+
+
 @mcp.tool()
 def container_shell_exec(
     command: Annotated[str, Field(description="Shell command to execute inside the container")],
@@ -255,18 +299,11 @@ def container_shell_exec(
     workdir: Annotated[str, Field(description="Working directory inside the container")] = _DEFAULT_WORKDIR,
 ) -> str:
     """Execute a shell command inside the managed Docker container."""
-    global _container_name
-    if _container_name is None:
-        try:
-            _container_name = _start_container()
-        except RuntimeError as e:
-            return f"Failed to start container: {e}"
-
-    cmd = ["docker", "exec", "-w", workdir, _container_name, "bash", "-c", command]
-    logging.debug(f"Executing: {' '.join(cmd)}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+        result = exec_in_container(command, timeout, workdir)
+    except RuntimeError as e:
+        return f"Failed to start container: {e}"
+    if result.timed_out:
         return f"[exit code: timeout after {timeout}s]"
 
     output = result.stdout

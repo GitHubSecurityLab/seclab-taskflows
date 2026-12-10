@@ -95,6 +95,8 @@ taskflow:
       env:
         CONTAINER_TIMEOUT: "600"
         CONTAINER_PERSIST: "false"
+        AUDIT_V2_REPO: "{{ globals.repo }}"
+        AUDIT_V2_TARGET: "audited_commit"
       user_prompt: |
         {% include 'seclab_taskflows.prompts.audit_v2.engagement' %}
 
@@ -208,6 +210,8 @@ taskflow:
         CONTAINER_TIMEOUT: "600"
         CONTAINER_PERSIST: "false"
         CONTAINER_WORKSPACE: "{{ env('DATA_DIR') }}/repo_latest_release"
+        AUDIT_V2_REPO: "{{ globals.repo }}"
+        AUDIT_V2_TARGET: "latest_release"
       user_prompt: |
         {% include 'seclab_taskflows.prompts.audit_v2.engagement' %}
 
