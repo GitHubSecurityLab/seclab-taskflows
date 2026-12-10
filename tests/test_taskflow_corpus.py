@@ -93,6 +93,7 @@ _FINDING = {
             "demonstrated_effects": ["reachability_only"],
             "attempt_ids": [1],
             "notes": "",
+            "code_captured": True,
         },
         "latest_release": {
             "result": "not_reproduced",
@@ -100,6 +101,7 @@ _FINDING = {
             "demonstrated_effects": [],
             "attempt_ids": [2],
             "notes": "the release normalises the name first",
+            "code_captured": True,
         },
     },
 }

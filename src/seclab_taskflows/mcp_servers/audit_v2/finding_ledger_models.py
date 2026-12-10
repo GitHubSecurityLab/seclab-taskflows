@@ -250,9 +250,17 @@ class ReproductionAttempt(Base):
     model: Mapped[str] = mapped_column(default="")
     harness: Mapped[str] = mapped_column(Text, default="")
     outcome: Mapped[str]
-    # Literal output captured from the container. Demonstrated effects point
-    # into this text, so it is kept separate from the model's own explanation.
+    # Output as typed in by the model. Only attempts recorded before output
+    # was captured in code have it; it is kept for reading and is never
+    # accepted as evidence.
     observed: Mapped[str] = mapped_column(Text, default="")
+    # Capture ids by role, as JSON {"control": [...], "marker": [...],
+    # "setup": [...]}. Each id names a row the reproduction shell wrote to the
+    # capture store when the command ran.
+    captures: Mapped[str] = mapped_column(Text, default="{}")
+    # True when the evidence is captures recorded by code. False for attempts
+    # from before that, whose output was typed in by a model.
+    code_captured: Mapped[bool] = mapped_column(default=False)
     # The model's explanation: where it stopped, why a version was skipped.
     notes: Mapped[str] = mapped_column(Text, default="")
     target: Mapped[str] = mapped_column(default=TARGET_AUDITED_COMMIT)
@@ -271,9 +279,10 @@ class ReproductionAttempt(Base):
 class ReproductionEffect(Base):
     """One effect a reproduction demonstrated, backed by a span of its captured output.
 
-    The evidence is stored as offsets into the attempt's ``observed`` text, not
-    as a separate string, so it cannot say anything the captured output does
-    not.
+    The evidence is stored as a span of one capture's stdout or stderr, not as
+    a separate string, so it cannot say anything the captured output does
+    not. Effects recorded before captures existed have no ``capture_id`` and
+    span the attempt's ``observed`` text instead.
     """
 
     __tablename__ = "reproduction_effect"
@@ -282,6 +291,8 @@ class ReproductionEffect(Base):
     attempt_id = Column(Integer, ForeignKey("reproduction_attempt.id", ondelete="CASCADE"))
     finding_id = Column(Integer, ForeignKey("finding.id", ondelete="CASCADE"))
     effect: Mapped[str]
+    capture_id: Mapped[str] = mapped_column(default="")
+    stream: Mapped[str] = mapped_column(default="")
     excerpt_start: Mapped[int]
     excerpt_end: Mapped[int]
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

@@ -147,11 +147,15 @@ taskflow:
         Clean up processes and files you started before you finish, so the next
         finding starts from a known state.
 
+        Pass `finding_id` {{ result.finding_id }} with every
+        `container_shell_exec` command.
+
         Then call `store_reproduction_attempt` for finding
         {{ result.finding_id }} with target `audited_commit`, the outcome, the
-        exact commands you ran in `harness`, the literal container output in
-        `observed`, your explanation in `notes`, and, if the outcome is
-        `reproduced`, the effects it demonstrated in `demonstrated_effects`.
+        capture ids of the control run and the marker run, the exact commands
+        you ran in `harness`, your explanation in `notes`, and, if the outcome
+        is `reproduced`, the effects it demonstrated in
+        `demonstrated_effects`.
         Do not try the latest release here; a later step does that.
 
         {% include 'seclab_taskflows.prompts.audit_v2.reproduction_rules' %}
@@ -228,10 +232,12 @@ taskflow:
 
         Call `get_finding` for id {{ result.finding_id }}. Its reproduction
         attempt at the audited commit records the commands that worked in
-        `harness` and the output they produced in `observed`. Start from those
-        commands, adapting them only where the release differs: files may have
-        moved, been renamed or been fixed. Read the release's code at the
-        locations the finding names before you conclude anything.
+        `harness` and cites the captures they produced; `get_capture` returns
+        a capture's output. Start from those commands, adapting them only
+        where the release differs: files may have moved, been renamed or been
+        fixed. Read the release's code at the locations the finding names
+        before you conclude anything. Pass `finding_id`
+        {{ result.finding_id }} with every `container_shell_exec` command.
 
         Use the same method as at the audited commit: the same preconditions
         (required access {{ result.required_access | default('unknown') }},

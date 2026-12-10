@@ -11,6 +11,8 @@ server_params:
   env:
     FINDING_LEDGER_DIR: "{{ env('DATA_DIR') }}"
     REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
+    # Read-only here: the reproduction shell writes captures, the ledger checks them.
+    AUDIT_V2_CAPTURE_DIR: "{{ env('DATA_DIR') }}"
     LOG_DIR: "{{ env('LOG_DIR') }}"
 
 server_prompt: |
@@ -38,9 +40,12 @@ server_prompt: |
   - `store_reproduction_attempt` records an attempt against one version of the
     target, `audited_commit` or `latest_release`; the ledger fills in the
     commit or tag. Outcome `reproduced` only promotes a finding that is
-    already `confirmed`, and only at the audited commit. It must list the
+    already `confirmed`, and only at the audited commit. Evidence is cited by
+    capture id: the control run and the marker run, as recorded by the
+    reproduction shell when they ran. No output is typed in. It must list the
     effects the attempt demonstrated, each with an excerpt quoted verbatim
-    from `observed`; an effect the captured output does not show is refused.
+    from a marker capture; an effect the captured output does not show is
+    refused. `get_capture` returns a capture's output.
   - `adjudicate_finding` also accepts two kinds of reference, each checked
     against records that code wrote. `matches_advisory` names advisories from
     `get_upstream_context` that describe the same bug; the finding is then

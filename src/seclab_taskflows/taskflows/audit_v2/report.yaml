@@ -133,8 +133,11 @@ taskflow:
         then actually triggered in a container, and that no recorded advisory
         already covers. For each one give the title,
         component, the source-to-sink path with its locations, the CWE ids,
-        and the exact reproduction: the commands from `harness` and the
-        observed output from `observed`. State the preconditions exactly as
+        and the exact reproduction: the commands and output of the control
+        and marker captures, read with `get_capture`. If an attempt's
+        `code_captured` is false, its output was typed in by a model before
+        this pipeline captured output in code: say so, and do not present it
+        as captured output. State the preconditions exactly as
         the ledger records them: `required_access`, `required_config`, and
         whether the path is reachable in the default configuration.
 
@@ -239,8 +242,10 @@ taskflow:
            finding described as reproduced must be in state `reproduced`; one
            described as confirmed must be in state `confirmed`.
         2. Any reproduction the draft describes appears in that finding's
-           reproduction attempts, with outcome `reproduced`, and the observed
-           output in the draft matches what was actually recorded.
+           reproduction attempts, with outcome `reproduced`, and every quoted
+           output matches a cited capture (`get_capture`) exactly. Output from
+           an attempt whose `code_captured` is false must be labelled as
+           typed in, not captured.
         3. The preconditions and CWE ids in the draft match those in the
            ledger, and the draft has not added a severity rating, CVSS score or
            risk ranking of its own. The ledger records no severity; a draft

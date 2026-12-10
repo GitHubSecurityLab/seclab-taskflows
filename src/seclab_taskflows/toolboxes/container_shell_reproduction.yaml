@@ -66,4 +66,6 @@ server_prompt: |
 
   Every command is recorded by the tool as a capture: the command, its exit
   code and its stdout and stderr, under the id the reply starts with. Pass
-  the `finding_id` you are working on with every command.
+  the `finding_id` you are working on with every command. When you record
+  the reproduction you cite capture ids; the ledger reads the output from the
+  captures, so there is no need, and no way, to type it in.

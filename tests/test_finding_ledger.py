@@ -7,8 +7,10 @@ These focus on the promotion rules, because the ledger -- not the prompt -- is
 what guarantees a finding cannot claim more than its recorded evidence.
 """
 
+import sqlite3
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -22,6 +24,7 @@ from seclab_taskflows.mcp_servers.audit_v2.finding_ledger import (
     InvalidLedgerValueError,
     mcp,
 )
+from seclab_taskflows.mcp_servers.audit_v2.capture_store import MAX_STREAM_CHARS, CaptureStore
 from seclab_taskflows.mcp_servers.audit_v2.repo_survey import RepoSurveyBackend
 from seclab_taskflows.mcp_servers.audit_v2.finding_ledger_models import (
     Base,
@@ -91,24 +94,67 @@ def _confirm(ledger, finding_id, rationale="reachable", repo=REPO, **overrides):
     return ledger.adjudicate_finding(repo, finding_id, "exploitable", rationale, **preconditions)
 
 
-# Captured output from a synthetic reproduction: a control request, then a
-# neutral marker reaching the sink.
-OBSERVED = (
-    "$ curl -s 'http://127.0.0.1:8080/download?name=report.txt'\n"
-    "quarterly numbers\n"
-    "$ curl -s 'http://127.0.0.1:8080/download?name=../POC_MARKER_7f3a.txt'\n"
+# Output of a synthetic reproduction: a control request, then a neutral marker
+# reaching the sink. In the pipeline these are written by the reproduction
+# shell; here the tests write them through the same capture store.
+CONTROL_OUTPUT = "quarterly numbers\n"
+MARKER_OUTPUT = (
     "open() called with path=/srv/app/../POC_MARKER_7f3a.txt\n"
     "POC_MARKER_7f3a file contents\n"
 )
 REACHED = {"effect": "reachability_only", "excerpt": "path=/srv/app/../POC_MARKER_7f3a.txt"}
 
 
-def _reproduce(ledger, finding_id, repo=REPO, outcome="reproduced", effects=None, **kwargs):
-    """Record a reproduction attempt whose effects quote the captured output."""
+def _capture(ledger, finding_id, stdout, repo=REPO, target="audited_commit", **overrides):
+    """Write a capture the way the reproduction shell does, and return its id."""
+    fields = {
+        "repo": repo,
+        "finding_id": finding_id,
+        "target": target,
+        "backend": "test",
+        "command": "curl -s http://127.0.0.1:8080/download",
+        "workdir": "/workspace",
+        "exit_code": 0,
+        "timed_out": False,
+        "stdout": stdout,
+        "stderr": "",
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "finished_at": "2026-01-01T00:00:01+00:00",
+        **overrides,
+    }
+    return CaptureStore(ledger.capture_dir).append(**fields)["capture_id"]
+
+
+def _reproduce(
+    ledger,
+    finding_id,
+    repo=REPO,
+    outcome="reproduced",
+    effects=None,
+    target="audited_commit",
+    captures=None,
+    notes="",
+):
+    """Record a reproduction attempt citing a control and a marker capture."""
     if effects is None:
         effects = [REACHED] if outcome == "reproduced" else []
+    if captures is None:
+        captures = {}
+        if outcome in ("reproduced", "not_reproduced"):
+            captures = {
+                "control_captures": [_capture(ledger, finding_id, CONTROL_OUTPUT, repo, target)],
+                "marker_captures": [_capture(ledger, finding_id, MARKER_OUTPUT, repo, target)],
+            }
     return ledger.store_reproduction_attempt(
-        repo, finding_id, "reproducer", "curl ...", outcome, OBSERVED, effects, **kwargs
+        repo,
+        finding_id,
+        "reproducer",
+        "curl ...",
+        outcome,
+        effects,
+        target=target,
+        notes=notes,
+        **captures,
     )
 
 
@@ -379,9 +425,7 @@ class TestReproductionGate:
     def test_failed_reproduction_leaves_state_confirmed(self, ledger):
         finding_id = _contested_finding(ledger)
         _confirm(ledger, finding_id, "reachable")
-        ledger.store_reproduction_attempt(
-            REPO, finding_id, "reproducer", "curl ...", "not_reproduced", "404 returned"
-        )
+        _reproduce(ledger, finding_id, outcome="not_reproduced", notes="404 returned")
         assert ledger.get_finding(finding_id)["state"] == STATE_CONFIRMED
 
     def test_reproduced_finding_is_not_downgraded_by_adjudication(self, ledger):
@@ -393,9 +437,7 @@ class TestReproductionGate:
 
     def test_attempts_are_recorded_on_the_finding(self, ledger):
         finding_id = _add_finding(ledger)
-        ledger.store_reproduction_attempt(
-            REPO, finding_id, "reproducer", "python poc.py", "inconclusive", "server would not boot"
-        )
+        _reproduce(ledger, finding_id, outcome="inconclusive", notes="server would not boot")
         attempts = ledger.get_finding(finding_id)["reproduction_attempts"]
         assert len(attempts) == 1
         assert attempts[0]["outcome"] == "inconclusive"
@@ -432,15 +474,20 @@ class TestDemonstratedEffects:
         _reproduce(ledger, finding_id, effects=[{"effect": "read", "excerpt": excerpt}])
 
         finding = ledger.get_finding(finding_id)
-        start = OBSERVED.index(excerpt)
-        assert finding["reproduction_attempts"][0]["demonstrated_effects"] == [
+        attempt = finding["reproduction_attempts"][0]
+        (marker,) = attempt["captures"]["marker"]
+        start = MARKER_OUTPUT.index(excerpt)
+        assert attempt["demonstrated_effects"] == [
             {
                 "effect": "read",
+                "capture_id": marker["capture_id"],
+                "stream": "stdout",
                 "excerpt": excerpt,
                 "excerpt_start": start,
                 "excerpt_end": start + len(excerpt),
             }
         ]
+        assert attempt["code_captured"] is True
         assert finding["demonstrated_effects"] == ["read"]
         assert ledger.get_findings(REPO)[0]["demonstrated_effects"] == ["read"]
 
@@ -504,6 +551,128 @@ class TestDemonstratedEffects:
         finding_id = self._confirmed(ledger)
         _reproduce(ledger, finding_id, outcome="not_reproduced")
         assert ledger.get_finding(finding_id)["demonstrated_effects"] == []
+
+
+class TestCapturedEvidence:
+    """The ledger reads evidence from captures written by code, never from the model."""
+
+    def _confirmed(self, ledger):
+        finding_id = _contested_finding(ledger)
+        _confirm(ledger, finding_id, "reachable")
+        return finding_id
+
+    @pytest.mark.asyncio
+    async def test_the_tool_takes_no_output_text_from_the_model(self):
+        (tool,) = [t for t in await mcp.list_tools() if t.name == "store_reproduction_attempt"]
+        params = set(tool.parameters["properties"])
+        assert "observed" not in params
+        assert {"control_captures", "marker_captures"} <= params
+
+    def test_typed_output_is_not_an_argument(self, ledger):
+        finding_id = self._confirmed(ledger)
+        with pytest.raises(TypeError):
+            ledger.store_reproduction_attempt(
+                REPO, finding_id, "m", "", "reproduced", [REACHED], observed=MARKER_OUTPUT
+            )
+
+    def test_captures_read_back_and_can_be_fetched(self, ledger):
+        finding_id = self._confirmed(ledger)
+        _reproduce(ledger, finding_id)
+
+        finding = ledger.get_finding(finding_id)
+        attempt = finding["reproduction_attempts"][0]
+        assert finding["captures_verified"] is True
+        assert finding["reproduction_results"]["audited_commit"]["code_captured"] is True
+        (control,) = attempt["captures"]["control"]
+        assert control["command"].startswith("curl")
+        assert "stdout" not in control
+        assert ledger.get_capture(control["capture_id"])["stdout"] == CONTROL_OUTPUT
+
+    @pytest.mark.parametrize(
+        "captures",
+        [
+            pytest.param({"marker_captures": ["cap-x"]}, id="no-control"),
+            pytest.param({"control_captures": ["cap-x"]}, id="no-marker"),
+            pytest.param({"control_captures": ["cap-x"], "marker_captures": ["cap-x"]}, id="same-run-twice"),
+            pytest.param({"control_captures": ["a"], "marker_captures": ["b"]}, id="not-capture-ids"),
+            pytest.param(
+                {"control_captures": ["cap-" + "0" * 32], "marker_captures": ["cap-" + "1" * 32]},
+                id="forged-ids",
+            ),
+        ],
+    )
+    def test_missing_or_forged_captures_are_refused(self, ledger, captures):
+        finding_id = self._confirmed(ledger)
+        with pytest.raises(InvalidLedgerValueError):
+            _reproduce(ledger, finding_id, captures=captures)
+        assert ledger.get_finding(finding_id)["state"] == STATE_CONFIRMED
+
+    @pytest.mark.parametrize(
+        "label",
+        [
+            pytest.param({"finding_id": 999}, id="other-finding"),
+            pytest.param({"repo": "acme/other"}, id="other-repo"),
+            pytest.param({"target": "latest_release"}, id="other-version"),
+        ],
+    )
+    def test_a_capture_recorded_for_something_else_is_refused(self, ledger, label):
+        finding_id = self._confirmed(ledger)
+        fields = {"finding_id": finding_id, "repo": REPO, "target": "audited_commit", **label}
+        foreign = _capture(ledger, fields["finding_id"], MARKER_OUTPUT, fields["repo"], fields["target"])
+        captures = {
+            "control_captures": [_capture(ledger, finding_id, CONTROL_OUTPUT)],
+            "marker_captures": [foreign],
+        }
+        with pytest.raises(InvalidLedgerValueError, match="was recorded for"):
+            _reproduce(ledger, finding_id, captures=captures)
+
+    def test_an_effect_must_quote_a_marker_capture_not_the_control(self, ledger):
+        finding_id = self._confirmed(ledger)
+        with pytest.raises(InvalidLedgerValueError, match="marker capture"):
+            _reproduce(ledger, finding_id, effects=[{"effect": "read", "excerpt": "quarterly numbers"}])
+
+    def test_a_tampered_store_refuses_every_citation(self, ledger):
+        finding_id = self._confirmed(ledger)
+        control = _capture(ledger, finding_id, CONTROL_OUTPUT)
+        marker = _capture(ledger, finding_id, MARKER_OUTPUT)
+        with closing(sqlite3.connect(CaptureStore(ledger.capture_dir).path)) as conn:
+            conn.execute("DROP TRIGGER capture_is_append_only_update")
+            conn.execute(
+                "UPDATE capture SET stdout = ? WHERE capture_id = ?",
+                ("uid=0(root) gid=0(root)\n", marker),
+            )
+            conn.commit()
+
+        with pytest.raises(InvalidLedgerValueError, match="integrity"):
+            _reproduce(
+                ledger,
+                finding_id,
+                effects=[{"effect": "code_execution", "excerpt": "uid=0(root) gid=0(root)"}],
+                captures={"control_captures": [control], "marker_captures": [marker]},
+            )
+
+    def test_truncated_output_can_be_quoted_but_not_across_the_gap(self, ledger):
+        finding_id = self._confirmed(ledger)
+        long_output = "POC_MARKER_7f3a start\n" + "x" * (MAX_STREAM_CHARS * 2) + "\nPOC_MARKER_7f3a end\n"
+        marker = _capture(ledger, finding_id, long_output)
+        control = _capture(ledger, finding_id, CONTROL_OUTPUT)
+        captures = {"control_captures": [control], "marker_captures": [marker]}
+
+        with pytest.raises(InvalidLedgerValueError, match="gap"):
+            _reproduce(
+                ledger,
+                finding_id,
+                effects=[{"effect": "reachability_only", "excerpt": "xxxx\n[capture truncated"}],
+                captures=captures,
+            )
+        _reproduce(
+            ledger,
+            finding_id,
+            effects=[{"effect": "reachability_only", "excerpt": "POC_MARKER_7f3a end"}],
+            captures=captures,
+        )
+        (summary,) = ledger.get_finding(finding_id)["reproduction_attempts"][0]["captures"]["marker"]
+        assert summary["stdout_omitted"] > 0
 
 
 class TestReproductionTargets:
@@ -1145,6 +1314,10 @@ class TestDurability:
             assert finding["already_public"] == []
             assert finding["documented_by_design"] == []
             attempt = finding["reproduction_attempts"][0]
+            # Typed-in output from before code capture stays readable, marked as such.
+            assert attempt["code_captured"] is False
+            assert attempt["observed"] == "marker seen"
+            assert finding["reproduction_results"]["audited_commit"]["code_captured"] is False
             assert attempt["target"] == "audited_commit"
             assert attempt["notes"] == ""
             assert attempt["demonstrated_effects"] == []
@@ -1190,6 +1363,7 @@ class TestServerWiring:
             "adjudicate_finding",
             "merge_duplicate_finding",
             "store_reproduction_attempt",
+            "get_capture",
             "get_upstream_context",
             "get_security_statements",
             "get_ledger_summary",

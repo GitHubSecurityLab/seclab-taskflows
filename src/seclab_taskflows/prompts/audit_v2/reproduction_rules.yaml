@@ -51,9 +51,9 @@ prompt: |
   Record exactly one outcome:
 
   - `reproduced`     — you drove the entry point and observed your marker reach
-                       the sink at runtime. Put the exact commands in `harness`
-                       and the literal observed output in `observed`, and say
-                       what it demonstrated in `demonstrated_effects` (below).
+                       the sink at runtime. Cite the control run and the
+                       marker run by capture id, and say what it demonstrated
+                       in `demonstrated_effects` (below).
                        Only this outcome, at the audited commit, promotes a
                        confirmed finding.
   - `not_reproduced` — you got the target running, drove the path, and the
@@ -72,10 +72,27 @@ prompt: |
   finding that stays confirmed-but-unvalidated is an honest result. A finding
   marked reproduced on evidence you did not see is a lie in the report.
 
-  `observed` holds captured output only: what the container printed, copied
-  verbatim, including the control run. Your own explanation, interpretation
-  and corrections to the preconditions go in `notes`. Keep them apart, because
-  the ledger treats `observed` as the evidence.
+  ## Evidence is cited, not typed
+
+  Every command you run with `container_shell_exec` is recorded by the tool as
+  a capture: the command, its exit code, and its stdout and stderr exactly as
+  the container produced them. The reply starts with the capture id. Pass the
+  `finding_id` you are working on with every command; a capture labelled for
+  another finding cannot be cited for this one.
+
+  When you record the attempt, you cite captures by id and never paste output:
+
+  - `control_captures`: the run(s) with ordinary input, showing what normal
+    looks like.
+  - `marker_captures`: the run(s) with your marker.
+  - `setup_captures`: optional build and start-up runs, for example the one
+    where an inconclusive attempt stopped.
+
+  `reproduced` and `not_reproduced` need at least one control and one marker
+  capture. The ledger reads the output from the captures and refuses an id it
+  did not record, or one recorded for a different finding or version. Your
+  explanation, interpretation and corrections to the preconditions go in
+  `notes`.
 
   Set `target` to the version you ran against: `audited_commit` for the tree
   every earlier stage read, `latest_release` for the release tree. The ledger
@@ -87,10 +104,11 @@ prompt: |
   A `reproduced` outcome must list the effects the attempt actually
   demonstrated, and the ledger refuses one without them. Each entry is an
   `effect` and an `excerpt`: at least a few words copied character for
-  character from `observed` that show the effect. The ledger looks the excerpt
-  up in `observed` and refuses the effect if it is not there, so quote the
-  output exactly and make sure the output that shows the effect is in
-  `observed`. The effects are:
+  character from the stdout or stderr of one of your marker captures, and
+  optionally that capture's `capture_id`. The ledger looks the excerpt up in
+  the captures and refuses the effect if it is not there, so quote the output
+  exactly. If the output that shows the effect is not in a marker capture, run
+  the command again so that it is. The effects are:
 
   - `reachability_only`   — the marker reached the sink and nothing beyond that
                             was shown. This is the expected result of a
@@ -118,7 +136,7 @@ prompt: |
   marker file you placed outside the permitted root being returned shows
   `read`. Do not stage a more forceful run just to earn a stronger effect;
   `reachability_only` is an honest and sufficient result. An effect you cannot
-  quote from `observed` did not happen as far as the report is concerned.
+  quote from a marker capture did not happen as far as the report is concerned.
 
   ## Neutral markers and names
 

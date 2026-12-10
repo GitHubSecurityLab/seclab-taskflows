@@ -11,13 +11,16 @@ resumable and makes the promotion rules auditable.
 Promotion is enforced here, not in prompts: a finding only becomes
 ``confirmed`` through adjudication, and only becomes ``reproduced`` when a
 reproduction attempt at the audited commit observed its flow reaching the sink
-from a ``confirmed`` state. That attempt also has to say what it demonstrated,
-with each effect pointing into the output it captured.
+from a ``confirmed`` state. That attempt cites its evidence by capture id,
+output the reproduction shell recorded in code, and says what it demonstrated
+with each effect pointing into one of those captures.
 """
 
 import json
 import logging
+import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 
 from fastmcp import FastMCP
@@ -35,6 +38,7 @@ from .finding_ledger_models import (
     LATEST_RELEASE_STATUSES,
     MIN_EFFECT_EXCERPT_CHARS,
     OUTCOME_NOT_ATTEMPTED,
+    OUTCOME_NOT_REPRODUCED,
     OUTCOME_REPRODUCED,
     POSITION_EXPLOITABLE,
     POSITION_NOT_EXPLOITABLE,
@@ -68,6 +72,7 @@ from .finding_ledger_models import (
     UpstreamContext,
 )
 from ..utils import normalizes_repo, process_repo
+from .capture_store import CaptureIntegrityError, CaptureStore
 from .repo_survey_models import SURVEY_DB_FILENAME, SecurityStatement, security_statement_to_dict
 from .repo_survey_models import Base as SurveyBase
 from .schema_init import open_state_engine
@@ -82,6 +87,9 @@ logging.basicConfig(
 MEMORY = mcp_data_dir("seclab-taskflows", "finding_ledger", "FINDING_LEDGER_DIR")
 # The survey store, read to check references to the project's security statements.
 SURVEY = mcp_data_dir("seclab-taskflows", "repo_survey", "REPO_SURVEY_DIR")
+# The reproduction capture store, read to check cited evidence. It defaults to
+# the ledger's own directory, which is where the reproduction shell writes it.
+CAPTURES = os.environ.get("AUDIT_V2_CAPTURE_DIR") or str(MEMORY)
 
 
 def _merge_labels(*label_groups) -> str:
@@ -166,17 +174,51 @@ def verdict_to_dict(v):
     }
 
 
-def effect_to_dict(e, observed):
-    """An effect with its evidence read back out of the attempt's captured output."""
+CAPTURE_ROLES = ("control", "marker", "setup")
+
+
+def _capture_ids(a) -> dict:
+    try:
+        loaded = json.loads(a.captures or "{}")
+    except (json.JSONDecodeError, ValueError):
+        loaded = {}
+    return {role: list(loaded.get(role) or []) for role in CAPTURE_ROLES}
+
+
+def effect_to_dict(e, observed, captures):
+    """An effect with its evidence read back out of the capture (or legacy text) it spans."""
+    if e.capture_id:
+        record = captures.get(e.capture_id)
+        text = (record or {}).get(e.stream) or ""
+    else:
+        text = observed or ""
     return {
         "effect": e.effect,
-        "excerpt": (observed or "")[e.excerpt_start : e.excerpt_end],
+        "capture_id": e.capture_id,
+        "stream": e.stream,
+        "excerpt": text[e.excerpt_start : e.excerpt_end],
         "excerpt_start": e.excerpt_start,
         "excerpt_end": e.excerpt_end,
     }
 
 
-def attempt_to_dict(a, effects=()):
+def capture_summary(record) -> dict:
+    """What a capture was, without its output; `get_capture` returns the output."""
+    return {
+        "capture_id": record["capture_id"],
+        "command": record["command"],
+        "exit_code": record["exit_code"],
+        "timed_out": bool(record["timed_out"]),
+        "stdout_omitted": record["stdout_omitted"],
+        "stderr_omitted": record["stderr_omitted"],
+        "started_at": record["started_at"],
+    }
+
+
+def attempt_to_dict(a, effects=(), captures=None):
+    """One attempt. ``captures`` maps capture id to its verified record."""
+    captures = captures or {}
+    by_role = _capture_ids(a)
     return {
         "attempt_id": a.id,
         "finding_id": a.finding_id,
@@ -185,9 +227,16 @@ def attempt_to_dict(a, effects=()):
         "version_ref": a.version_ref,
         "harness": a.harness,
         "outcome": a.outcome,
+        "code_captured": bool(a.code_captured),
+        "captures": {
+            role: [capture_summary(captures[i]) if i in captures else {"capture_id": i} for i in ids]
+            for role, ids in by_role.items()
+        },
+        # Only attempts from before code capture have typed-in output. It is
+        # returned so older ledgers stay readable, and never counts as evidence.
         "observed": a.observed,
         "notes": a.notes,
-        "demonstrated_effects": [effect_to_dict(e, a.observed) for e in effects],
+        "demonstrated_effects": [effect_to_dict(e, a.observed, captures) for e in effects],
     }
 
 
@@ -392,6 +441,9 @@ def _summarise_target(target, attempts, effects_by_attempt, versions) -> dict:
             ),
             "attempt_ids": [a.id for a in at_target],
             "notes": reproduced[-1].notes,
+            # Whether the reproduction this result stands on cites captures
+            # recorded by code, or is an older attempt with typed-in output.
+            "code_captured": any(a.code_captured for a in reproduced),
         }
     if at_target:
         last = at_target[-1]
@@ -401,6 +453,7 @@ def _summarise_target(target, attempts, effects_by_attempt, versions) -> dict:
             "demonstrated_effects": [],
             "attempt_ids": [a.id for a in at_target],
             "notes": last.notes,
+            "code_captured": bool(last.code_captured),
         }
     return {
         "result": OUTCOME_NOT_ATTEMPTED,
@@ -408,6 +461,7 @@ def _summarise_target(target, attempts, effects_by_attempt, versions) -> dict:
         "demonstrated_effects": [],
         "attempt_ids": [],
         "notes": _unattempted_reason(target, versions),
+        "code_captured": False,
     }
 
 
@@ -448,13 +502,62 @@ def _require(value: str, allowed, name: str) -> str:
     return normalized
 
 
-def _locate_effects(outcome: str, observed: str, effects) -> list[tuple[str, int, int]]:
-    """Validate demonstrated effects and find each excerpt in the captured output.
+def _capture_refs(values, name):
+    refs = _references(values, name)
+    bad = [r for r in refs if not r.startswith("cap-")]
+    if bad:
+        msg = f"{name} takes capture ids as returned by container_shell_exec, got {', '.join(bad)}"
+        raise InvalidLedgerValueError(msg)
+    return refs
 
-    An effect is only accepted with an excerpt that occurs verbatim in
-    ``observed``, and it is stored as the span it occupies there. That keeps
-    effects to what the captured output shows: a claim the output does not
-    contain has nothing to point at and is refused.
+
+def _load_captures(store_dir, repo, finding_id, target, by_role) -> dict:
+    """Read and check every referenced capture, or raise with what is wrong.
+
+    A capture must exist in the store with a valid chain, which is what makes
+    an id the model invented, or one it copied from somewhere else, useless:
+    only the reproduction shell writes rows there. It must also be for this
+    repo, this finding and this version, so evidence from one attempt cannot
+    be cited by another.
+    """
+    wanted = [i for ids in by_role.values() for i in ids]
+    if not wanted:
+        return {}
+    try:
+        found = CaptureStore(store_dir, read_only=True).get(wanted)
+    except CaptureIntegrityError as exc:
+        msg = f"the capture store failed its integrity check, so no capture can be cited: {exc}"
+        raise InvalidLedgerValueError(msg) from exc
+    except sqlite3.Error as exc:
+        msg = f"the capture store could not be read: {exc}"
+        raise InvalidLedgerValueError(msg) from exc
+    unknown = [i for i in wanted if i not in found]
+    if unknown:
+        msg = (
+            f"unknown capture ids: {', '.join(unknown)}. Cite only ids returned by "
+            f"container_shell_exec in the reproduction container."
+        )
+        raise InvalidLedgerValueError(msg)
+    for capture_id, record in found.items():
+        expected = (repo, finding_id, target)
+        actual = (record["repo"], record["finding_id"], record["target"])
+        if actual != expected:
+            msg = (
+                f"capture {capture_id} was recorded for repo {actual[0]!r}, finding "
+                f"{actual[1]}, {actual[2]}; this attempt is repo {repo!r}, finding "
+                f"{finding_id}, {target}. Run the command again with finding_id={finding_id}."
+            )
+            raise InvalidLedgerValueError(msg)
+    return found
+
+
+def _locate_effects(outcome, effects, marker_ids, captures) -> list[tuple[str, str, str, int, int]]:
+    """Validate demonstrated effects and find each excerpt in a marker capture.
+
+    Returns ``(effect, capture_id, stream, start, end)`` per effect. An excerpt
+    must occur verbatim in the stdout or stderr of one of the attempt's marker
+    captures (the one named by ``capture_id`` if given), and may not span a
+    truncation gap. The excerpt text itself is never stored, only where it is.
     """
     if effects is None:
         effects = []
@@ -472,12 +575,11 @@ def _locate_effects(outcome: str, observed: str, effects) -> list[tuple[str, int
     if not effects:
         msg = (
             f"outcome {OUTCOME_REPRODUCED!r} needs at least one demonstrated effect, each "
-            f"with an excerpt copied verbatim from observed. Use "
+            f"with an excerpt copied verbatim from a marker capture's output. Use "
             f"{EFFECT_REACHABILITY_ONLY!r} if the marker reaching the sink is all that "
             f"was shown. Effects: {', '.join(DEMONSTRATED_EFFECTS)}"
         )
         raise InvalidLedgerValueError(msg)
-    observed = observed or ""
     located = []
     for entry in effects:
         if not isinstance(entry, dict):
@@ -488,19 +590,33 @@ def _locate_effects(outcome: str, observed: str, effects) -> list[tuple[str, int
         if not isinstance(excerpt, str) or len(excerpt.strip()) < MIN_EFFECT_EXCERPT_CHARS:
             msg = (
                 f"effect {effect!r} needs an excerpt of at least "
-                f"{MIN_EFFECT_EXCERPT_CHARS} characters copied verbatim from observed"
+                f"{MIN_EFFECT_EXCERPT_CHARS} characters copied verbatim from a marker capture"
             )
             raise InvalidLedgerValueError(msg)
-        start = observed.find(excerpt)
-        if start < 0:
+        named = (entry.get("capture_id") or "").strip()
+        if named and named not in marker_ids:
+            msg = f"effect {effect!r} names capture {named}, which is not one of this attempt's marker captures"
+            raise InvalidLedgerValueError(msg)
+        span = None
+        for capture_id in [named] if named else marker_ids:
+            record = captures[capture_id]
+            for stream in ("stdout", "stderr"):
+                start = record[stream].find(excerpt)
+                gap = (record[f"{stream}_gap_start"], record[f"{stream}_gap_end"])
+                if start >= 0 and not (gap[0] is not None and start < gap[1] and start + len(excerpt) > gap[0]):
+                    span = (capture_id, stream, start, start + len(excerpt))
+                    break
+            if span:
+                break
+        if span is None:
             msg = (
-                f"the excerpt for effect {effect!r} does not appear in observed. Quote the "
-                f"captured output exactly, and put the output that shows the effect in "
-                f"observed; an effect the captured output does not show cannot be recorded"
+                f"the excerpt for effect {effect!r} does not appear in the stdout or stderr "
+                f"of any marker capture of this attempt (truncated output cannot be quoted "
+                f"across its gap). Quote the captured output exactly."
             )
             raise InvalidLedgerValueError(msg)
-        located.append((effect, start, start + len(excerpt)))
-    names = {effect for effect, _, _ in located}
+        located.append((effect, *span))
+    names = {effect for effect, *_ in located}
     if EFFECT_REACHABILITY_ONLY in names and len(names) > 1:
         msg = (
             f"{EFFECT_REACHABILITY_ONLY!r} means nothing beyond reaching the sink was shown, "
@@ -535,8 +651,9 @@ class FindingLedgerBackend:
     findings, and then have nothing to show at the end.
     """
 
-    def __init__(self, state_dir: str, survey_dir: str | None = None):
+    def __init__(self, state_dir: str, survey_dir: str | None = None, capture_dir: str | None = None):
         self.state_dir = state_dir
+        self.capture_dir = capture_dir or state_dir
         # Opened on first use: only a documented-by-design reference needs it.
         self.survey_dir = survey_dir or state_dir
         self._survey_engine = None
@@ -560,6 +677,11 @@ class FindingLedgerBackend:
                 ("finding", "already_public", "TEXT NOT NULL DEFAULT '[]'"),
                 ("finding", "documented_by_design", "TEXT NOT NULL DEFAULT '[]'"),
                 ("reproduction_attempt", "notes", "TEXT NOT NULL DEFAULT ''"),
+                # Attempts from before code capture read as not code-captured.
+                ("reproduction_attempt", "captures", "TEXT NOT NULL DEFAULT '{}'"),
+                ("reproduction_attempt", "code_captured", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("reproduction_effect", "capture_id", "VARCHAR NOT NULL DEFAULT ''"),
+                ("reproduction_effect", "stream", "VARCHAR NOT NULL DEFAULT ''"),
                 (
                     "reproduction_attempt",
                     "target",
@@ -948,10 +1070,12 @@ class FindingLedgerBackend:
         model,
         harness,
         outcome,
-        observed,
         demonstrated_effects=None,
         target=TARGET_AUDITED_COMMIT,
         notes="",
+        control_captures=None,
+        marker_captures=None,
+        setup_captures=None,
     ):
         """Record a dynamic reachability attempt against one version of the target.
 
@@ -960,16 +1084,39 @@ class FindingLedgerBackend:
         at the latest release is recorded information about shipped code and
         never changes state.
 
-        A ``reproduced`` outcome must say what it demonstrated, as effects that
-        each quote the captured output in ``observed``. The commit or tag is
-        taken from the recorded target versions, not from the caller.
+        Evidence is cited, never supplied: the attempt names capture ids that
+        the reproduction shell wrote when the commands ran. A ``reproduced`` or
+        ``not_reproduced`` outcome needs both a control capture (ordinary
+        input) and a marker capture. A ``reproduced`` outcome must say what it
+        demonstrated, as effects whose excerpts occur in a marker capture's
+        output. The commit or tag is taken from the recorded target versions.
         """
         outcome = _require(outcome, REPRODUCTION_OUTCOMES, "outcome")
         target = _require(target or TARGET_AUDITED_COMMIT, REPRODUCTION_TARGETS, "target")
         if outcome == OUTCOME_NOT_ATTEMPTED and not (notes or "").strip():
             msg = f"outcome {OUTCOME_NOT_ATTEMPTED!r} needs the reason in notes"
             raise InvalidLedgerValueError(msg)
-        located = _locate_effects(outcome, observed, demonstrated_effects)
+        by_role = {
+            "control": _capture_refs(control_captures, "control_captures"),
+            "marker": _capture_refs(marker_captures, "marker_captures"),
+            "setup": _capture_refs(setup_captures, "setup_captures"),
+        }
+        if set(by_role["control"]) & set(by_role["marker"]):
+            msg = "a capture cannot be both the control and the marker run"
+            raise InvalidLedgerValueError(msg)
+        if outcome in (OUTCOME_REPRODUCED, OUTCOME_NOT_REPRODUCED) and not (
+            by_role["control"] and by_role["marker"]
+        ):
+            msg = (
+                f"outcome {outcome!r} needs at least one control capture (the ordinary "
+                f"input) and one marker capture, both as capture ids from container_shell_exec"
+            )
+            raise InvalidLedgerValueError(msg)
+        if outcome == OUTCOME_NOT_ATTEMPTED and any(by_role.values()):
+            msg = f"outcome {OUTCOME_NOT_ATTEMPTED!r} ran nothing, so it cites no captures"
+            raise InvalidLedgerValueError(msg)
+        captures = _load_captures(self.capture_dir, repo, finding_id, target, by_role)
+        located = _locate_effects(outcome, demonstrated_effects, by_role["marker"], captures)
         with Session(self.engine) as session:
             finding = session.get(Finding, finding_id)
             if finding is None:
@@ -995,19 +1142,23 @@ class FindingLedgerBackend:
                 model=model or "",
                 harness=harness or "",
                 outcome=outcome,
-                observed=observed or "",
+                observed="",
+                captures=json.dumps(by_role),
+                code_captured=True,
                 notes=notes or "",
                 target=target,
                 version_ref=version_ref,
             )
             session.add(attempt)
             session.flush()
-            for effect, start, end in located:
+            for effect, capture_id, stream, start, end in located:
                 session.add(
                     ReproductionEffect(
                         attempt_id=attempt.id,
                         finding_id=finding_id,
                         effect=effect,
+                        capture_id=capture_id,
+                        stream=stream,
                         excerpt_start=start,
                         excerpt_end=end,
                     )
@@ -1022,7 +1173,7 @@ class FindingLedgerBackend:
                 promoted = True
             state = finding.state
             session.commit()
-        effects = ", ".join(_unique(effect for effect, _, _ in located))
+        effects = ", ".join(_unique(effect for effect, *_ in located))
         at = f"{target} {version_ref}".rstrip()
         if promoted:
             return (
@@ -1228,11 +1379,36 @@ class FindingLedgerBackend:
             view = self._reproduction_views(session, finding.repo, [finding_id])[finding_id]
             data["demonstrated_effects"] = view["demonstrated_effects"]
             data["reproduction_results"] = view["reproduction_results"]
+            captures, verified = self._read_captures(view["attempts"])
             data["reproduction_attempts"] = [
-                attempt_to_dict(a, view["effects_by_attempt"].get(a.id, ()))
+                attempt_to_dict(a, view["effects_by_attempt"].get(a.id, ()), captures)
                 for a in view["attempts"]
             ]
+            data["captures_verified"] = verified
             return data
+
+    def _read_captures(self, attempts):
+        """The captures *attempts* cite, and whether the store verified.
+
+        A read never fails on a damaged store; it returns no captures and says
+        so, and the report states it rather than quoting unverified output.
+        """
+        ids = [i for a in attempts for role in _capture_ids(a).values() for i in role]
+        if not ids:
+            return {}, True
+        try:
+            return CaptureStore(self.capture_dir, read_only=True).get(ids), True
+        except (CaptureIntegrityError, sqlite3.Error):
+            logging.exception("capture store did not verify")
+            return {}, False
+
+    def get_capture(self, capture_id):
+        """One verified capture with its output, or None if it is not in the store."""
+        try:
+            return CaptureStore(self.capture_dir, read_only=True).get([capture_id]).get(capture_id)
+        except (CaptureIntegrityError, sqlite3.Error) as exc:
+            msg = f"the capture store did not verify: {exc}"
+            raise InvalidLedgerValueError(msg) from exc
 
     @normalizes_repo
     def find_similar_findings(self, repo, component, vuln_class):
@@ -1254,7 +1430,7 @@ class FindingLedgerBackend:
         return {"repo": repo.lower(), "total": len(findings), "by_state": counts}
 
 
-backend = FindingLedgerBackend(MEMORY, SURVEY)
+backend = FindingLedgerBackend(MEMORY, SURVEY, CAPTURES)
 
 mcp = FastMCP("FindingLedger")
 
@@ -1479,15 +1655,25 @@ def store_reproduction_attempt(
     repo: str = Field(description="The name of the GitHub repository"),
     finding_id: int = Field(description="The ID of the finding being validated"),
     outcome: str = Field(description=f"One of: {', '.join(REPRODUCTION_OUTCOMES)}"),
-    harness: str = Field(description="The exact commands you ran to build, start and probe the target", default=""),
-    observed: str = Field(
+    control_captures: list[str] = Field(
         description=(
-            "Literal container output, copied verbatim, showing whether the marker "
-            "reached the sink. Only captured output goes here; put your own "
-            "explanation in notes. Demonstrated effects must quote this text."
+            "Capture ids (from container_shell_exec) of the control run: the entry point "
+            "driven with ordinary input. Required for reproduced and not_reproduced."
         ),
-        default="",
+        default_factory=list,
     ),
+    marker_captures: list[str] = Field(
+        description=(
+            "Capture ids of the run(s) with the marker value. Required for reproduced "
+            "and not_reproduced; demonstrated effects must quote these."
+        ),
+        default_factory=list,
+    ),
+    setup_captures: list[str] = Field(
+        description="Optional capture ids of build and start-up commands, e.g. where an inconclusive attempt stopped.",
+        default_factory=list,
+    ),
+    harness: str = Field(description="The exact commands you ran to build, start and probe the target", default=""),
     model: str = Field(description="Label of the model that ran the attempt", default=""),
     target: str = Field(
         description=(
@@ -1501,9 +1687,9 @@ def store_reproduction_attempt(
             "Required when outcome is reproduced, and only allowed then. One entry per "
             "effect the attempt actually demonstrated, as {'effect': <one of: "
             f"{', '.join(DEMONSTRATED_EFFECTS)}>, 'excerpt': <at least "
-            f"{MIN_EFFECT_EXCERPT_CHARS} characters copied verbatim from observed that "
-            f"show it>}}. Use {EFFECT_REACHABILITY_ONLY} alone when reaching the sink is "
-            "all that was shown."
+            f"{MIN_EFFECT_EXCERPT_CHARS} characters copied verbatim from a marker capture's "
+            "stdout or stderr>, 'capture_id': <optional, which marker capture>}. Use "
+            f"{EFFECT_REACHABILITY_ONLY} alone when reaching the sink is all that was shown."
         ),
         default_factory=list,
     ),
@@ -1517,8 +1703,9 @@ def store_reproduction_attempt(
 ):
     """Record a dynamic reachability-validation attempt run inside the sandboxed container.
 
-    Only a reproduced outcome at the audited commit promotes a confirmed finding.
-    An effect whose excerpt does not appear in observed is refused.
+    Evidence is cited by capture id, never typed in: the ledger reads the
+    output from the captures the reproduction shell recorded. Only a
+    reproduced outcome at the audited commit promotes a confirmed finding.
     """
     repo = process_repo(owner, repo)
     try:
@@ -1528,13 +1715,29 @@ def store_reproduction_attempt(
             model,
             harness,
             outcome,
-            observed,
             demonstrated_effects,
             target,
             notes,
+            control_captures,
+            marker_captures,
+            setup_captures,
         )
     except InvalidLedgerValueError as exc:
         return f"Error: {exc}"
+
+
+@mcp.tool()
+def get_capture(
+    capture_id: str = Field(description="A capture id cited by a reproduction attempt"),
+):
+    """Get one recorded capture: the command, exit code, and its stdout and stderr as captured."""
+    try:
+        record = backend.get_capture(capture_id)
+    except InvalidLedgerValueError as exc:
+        return f"Error: {exc}"
+    if record is None:
+        return f"No capture with id {capture_id}"
+    return json.dumps(record)
 
 
 @mcp.tool()

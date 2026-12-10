@@ -131,13 +131,13 @@ The rules the ledger enforces:
 - A `reproduced` outcome needs at least one effect; any other outcome may not
   have any.
 - Each effect needs an `excerpt` of at least eight characters that occurs
-  verbatim in the attempt's `observed` output. The ledger stores the span it
-  occupies there (`excerpt_start`, `excerpt_end`) rather than the text, and
-  reads the excerpt back out of `observed`, so an effect can only ever point
-  at output that was captured. An excerpt that is not in `observed`, or an
-  effect outside the vocabulary, is refused and nothing is recorded.
-- `observed` is for literal container output only. The model's own
-  explanation goes in `notes`.
+  verbatim in the stdout or stderr of one of the attempt's marker captures
+  (see "Reproduction captures" below). The ledger stores which capture and
+  stream, and the span the excerpt occupies there, rather than the text, and
+  reads the excerpt back out of the capture. An excerpt that is in no marker
+  capture, crosses a truncation gap, or names an effect outside the
+  vocabulary is refused and nothing is recorded.
+- No output is ever typed in. The model's own explanation goes in `notes`.
 
 The reproduction rules keep the reachability framing: a benign marker is
 still the method, and the engineer is told not to stage a more forceful run to
@@ -196,12 +196,80 @@ release is the audited commit, the audited result is carried over to it.
 
 The finding's own `demonstrated_effects` are those shown at the audited
 commit, which is what backs the `reproduced` state. Each entry in
-`reproduction_attempts` carries its `target`, `version_ref`, `observed`,
-`notes` and `demonstrated_effects` with their excerpts.
+`reproduction_attempts` carries its `target`, `version_ref`, `outcome`,
+`code_captured`, the capture ids it cites by role, `notes` and
+`demonstrated_effects` with their excerpts.
 
 Ledgers created before these fields existed are migrated when the server
 opens them: the new columns are added, older attempts read as attempts at the
 audited commit with no recorded effects, and nothing is rewritten.
+
+## Reproduction captures
+
+A reproduction's evidence is output the pipeline captured, never text a model
+typed. The reproduce stage's container shell (`reproduction_shell.py`)
+records every `container_shell_exec` call as it runs, and the ledger accepts
+an attempt only by reference to those records:
+
+- `store_reproduction_attempt` takes `control_captures`, `marker_captures` and
+  optional `setup_captures`, all capture ids. It takes no output text.
+  `reproduced` and `not_reproduced` need at least one control and one marker
+  capture.
+- Every cited capture must be in the store with a valid integrity chain, and
+  must have been recorded for the same repo, finding and version as the
+  attempt. An id the model invented, or one recorded for something else, is
+  refused and nothing is written.
+- Effect excerpts must come from a marker capture's stdout or stderr.
+- `get_finding` returns each attempt's captures without their output, and
+  `get_capture` returns one capture in full, for the report to quote.
+- Attempts recorded before captures existed keep their typed-in `observed`
+  text for reading, are marked `code_captured: false`, and the report says
+  their output was not captured by code.
+
+### Capture format, for other container backends
+
+The record format and write path live in one module, `capture_store.py`. Its
+docstring is the reference; in short:
+
+- One SQLite file, `reproduction_captures.db`, in the capture directory
+  (`AUDIT_V2_CAPTURE_DIR`, by default the run's data directory, where the
+  ledger looks for it). It must not be reachable from inside the reproduction
+  container.
+- One table, `capture`, one row per executed command, with: `seq` (integer
+  primary key, write order), `capture_id` (`cap-` and 32 random hex
+  characters), `schema_version` (1), `repo` (`owner/repo`, lowercase),
+  `finding_id`, `target` (`audited_commit` or `latest_release`), `backend`,
+  `command`, `workdir`, `exit_code` (NULL on timeout), `timed_out`, `stdout`,
+  `stderr`, `stdout_omitted`/`stderr_omitted`, `stdout_gap_start`/`_end` and
+  `stderr_gap_start`/`_end`, `started_at`/`finished_at` (ISO 8601 UTC),
+  `prev_digest` and `digest`.
+- Streams are bounded to 16,000 characters each by keeping the head and tail
+  around a marker line. The number of characters dropped and the marker's span
+  in the stored text are recorded, and nothing can be quoted across the span.
+- `digest` is the SHA-256 of the canonical JSON (sorted keys, no whitespace)
+  of every column except `seq` and `digest`, including `prev_digest`, which is
+  the previous row's `digest` ("" for the first row). Rows are never updated
+  or deleted, and triggers enforce it. The ledger verifies the chain up to
+  every row it reads and refuses all citations if the chain is broken.
+
+A backend that does not run the local Docker CLI, for example a reproduction
+container behind a small HTTP shell, satisfies the interface by:
+
+1. running each command and keeping its exit code (or a timeout) and its
+   stdout and stderr separately;
+2. appending one row per command, in execution order, with the repo and
+   version taken from its own configuration rather than from the caller, and
+   the caller-supplied finding id. In Python that is
+   `CaptureStore(dir).append(...)`; otherwise it writes the same row in one
+   `BEGIN IMMEDIATE` transaction that reads the last `digest` and computes
+   the new one;
+3. returning the new `capture_id` to the caller with the output;
+4. writing to the capture directory the ledger reads, and keeping that
+   directory out of the container's reach.
+
+The integrity chain protects against a model forging or editing evidence and
+against accidents. It is not a defence against someone who can write to the
+data directory.
 
 ## Upstream status at audit time
 
