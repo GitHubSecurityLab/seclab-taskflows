@@ -86,7 +86,9 @@ taskflow:
 
         Build the case that this finding is exploitable. Walk the path from the
         entry point to the sink, and for every check between them explain, with
-        the line in front of you, why it fails to stop a hostile value.
+        the line in front of you, why it fails to stop a hostile value. Where a
+        comment claims the input is trusted or checked (`get_trust_claims`),
+        show from the code whether that is true.
 
         Then record your position with `store_contest_verdict` for finding
         {{ result.finding_id }}, with role `prosecution`. Put your full
@@ -137,11 +139,20 @@ taskflow:
         documents this behaviour as intended. Take the strongest one you can
         support with code.
 
+        Your defense has to rest on code. For the guard or trust boundary you
+        rely on, call `cite_code` and give the citation ids in your rationale;
+        the adjudicator can only reject the finding by citing code. A comment
+        or docstring that says the input is trusted, internal or sanitized is
+        not a defense: show the code that makes it so, or drop that line of
+        attack.
+
         Call `get_security_statements` for the repo {{ result.repo }}. If the
         project documents this behaviour as by design, or places this input
         outside what it defends against, cite the statement by its
         `statement_id`, quote the excerpt exactly, and show from the code that
-        this path is the case the statement describes.
+        this path is the case the statement describes. Only those statements,
+        from the project's security documentation, count as documented
+        design; a code comment never does.
 
         Then record your position with `store_contest_verdict` for finding
         {{ result.finding_id }}, with role `defense`. Put your full argument in
@@ -200,6 +211,15 @@ taskflow:
         by downstream, so derive them from the code you just read rather than
         from what this vulnerability class usually implies.
 
+        If you reject the finding, or confirm it in a narrower form (a stricter
+        `required_access`, a `required_config`, `default_reachable: no` or
+        `user_interaction: required`), pass `code_citations`: the `cite_code`
+        citation ids of the code that guards the path. Cite code, not
+        comments; the ledger refuses a citation that is only comments or
+        docstrings, and refuses the decision without one unless
+        `documented_by_design` settles it. A comment asserting the input is
+        trusted is a claim to verify, not a reason to reject.
+
         Call `get_security_statements` and `get_upstream_context` for the repo
         {{ result.repo }}, then record what they settle:
 
@@ -208,6 +228,8 @@ taskflow:
           documentation says, pass the statement ids in `documented_by_design`
           and quote the excerpt in your rationale. Do this only when the
           statement covers this path, not because it covers the general area.
+          Statements come from the project's security documentation; a code
+          comment or a trust claim never qualifies.
         - If a listed advisory describes this same bug, pass its `advisory_id`
           or CVE id in `matches_advisory`. This records the finding as already
           public. It does not change your position.

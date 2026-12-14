@@ -31,9 +31,11 @@ from .repo_survey_models import (
     Component,
     EntryPoint,
     SecurityStatement,
+    TrustClaim,
     component_to_dict,
     entry_point_to_dict,
     security_statement_to_dict,
+    trust_claim_to_dict,
 )
 
 logging.basicConfig(
@@ -75,7 +77,12 @@ class RepoSurveyBackend:
             state_dir,
             SURVEY_DB_FILENAME,
             Base,
-            [Component.__table__, EntryPoint.__table__, SecurityStatement.__table__],
+            [
+                Component.__table__,
+                EntryPoint.__table__,
+                SecurityStatement.__table__,
+                TrustClaim.__table__,
+            ],
         )
 
     def dispose(self):
@@ -278,6 +285,26 @@ class RepoSurveyBackend:
             return [security_statement_to_dict(s) for s in rows]
 
     @normalizes_repo
+    def record_trust_claims(self, repo, claims):
+        """Replace the repo's trust claims. Not exposed as a tool; written by code only."""
+        with Session(self.engine) as session:
+            session.query(TrustClaim).filter(TrustClaim.repo == repo).delete()
+            for claim in claims:
+                session.add(
+                    TrustClaim(
+                        repo=repo,
+                        path=claim["path"],
+                        line=int(claim["line"]),
+                        kind=claim["kind"],
+                        symbol=claim.get("symbol") or "",
+                        text=claim["text"],
+                    )
+                )
+            session.commit()
+            rows = session.query(TrustClaim).filter(TrustClaim.repo == repo).order_by(TrustClaim.id).all()
+            return [trust_claim_to_dict(c) for c in rows]
+
+    @normalizes_repo
     def get_security_statements(self, repo):
         with Session(self.engine) as session:
             rows = (
@@ -294,6 +321,7 @@ class RepoSurveyBackend:
             components = session.query(Component).filter(Component.repo == repo).delete()
             session.query(EntryPoint).filter(EntryPoint.repo == repo).delete()
             session.query(SecurityStatement).filter(SecurityStatement.repo == repo).delete()
+            session.query(TrustClaim).filter(TrustClaim.repo == repo).delete()
             session.commit()
             return components
 

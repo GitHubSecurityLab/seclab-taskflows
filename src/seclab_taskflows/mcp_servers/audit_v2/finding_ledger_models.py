@@ -208,6 +208,9 @@ class Finding(Base):
     # JSON-encoded list of "CWE-nnn" strings, most specific first.
     cwe: Mapped[str] = mapped_column(Text, default="[]")
     disposition_reason: Mapped[str] = mapped_column(Text, default="")
+    # Code citation ids the adjudication rests on: the guard or trust boundary
+    # behind a rejection or a narrowing. JSON list.
+    adjudication_citations: Mapped[str] = mapped_column(Text, default="[]")
     # Advisories that already cover this finding, as a JSON list of
     # {"advisory_id", "cve_id", "url", "basis", "matched_on"}. Only the ledger
     # writes it, from the recorded upstream advisories.
@@ -485,3 +488,29 @@ class DependencyFetch(Base):
     # "default" or "configured"; the configured URL itself is never stored.
     registry: Mapped[str] = mapped_column(default="default")
     fetched_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+# What citing code showed about a trust claim.
+CLAIM_VERIFIED = "verified"
+CLAIM_CONTRADICTED = "contradicted"
+CLAIM_STATUSES = (CLAIM_VERIFIED, CLAIM_CONTRADICTED)
+
+
+class TrustClaimAnnotation(Base):
+    """A model's verdict on a trust claim, recorded only with code citations.
+
+    The claim itself lives in the survey store and is written by code. This
+    records whether the code bears it out; the most recent annotation of a
+    claim is the one that stands.
+    """
+
+    __tablename__ = "trust_claim_annotation"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    repo: Mapped[str] = mapped_column(index=True)
+    claim_id: Mapped[int]
+    status: Mapped[str]
+    # JSON list of code citation ids.
+    citation_ids: Mapped[str] = mapped_column(Text, default="[]")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

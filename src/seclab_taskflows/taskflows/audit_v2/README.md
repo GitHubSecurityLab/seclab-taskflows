@@ -438,6 +438,53 @@ rest on documentation.
 By-design rejections get their own report section with the excerpts.
 Confirmations narrowed by documentation quote the excerpt in their own entry.
 
+## Comments are claims, code is evidence
+
+A comment or docstring that says "internal only", "not exposed to user input",
+"input already sanitized", "trusted callers only" or "safe" describes what its
+author intended. It may be stale, wrong, or true only for the callers the
+author had in mind, and a model that reads it as fact can miss real attack
+surface. Audit v2 treats such text as a claim to check, never as evidence that
+lowers a finding. This follows the discussion in
+[GitHubSecurityLab/seclab-taskflows#111](https://github.com/GitHubSecurityLab/seclab-taskflows/issues/111).
+
+- **Survey.** Components and entry points are identified from structural
+  evidence: public API, routes and handlers, command line parsing, parsing or
+  deserialisation of external data, network, file and IPC reads, plugin hooks.
+  A trust-asserting comment never removes one. A shell step,
+  `trust_claims.py`, records those comments as trust claims in the survey
+  store from code. It is a conservative phrase match over `#`, `//`, `/* */`
+  comments and Python docstrings, with the path, line, kind of claim and the
+  function it sits next to.
+- **Hunt.** Hunters are told comments describe intent, reachability is decided
+  from code paths, and a trust claim near a sink is a reason to look harder.
+  `get_trust_claims` lists the claims; `annotate_trust_claim` marks one
+  `verified` or `contradicted`, and the ledger only accepts that with
+  `cite_code` citations of code.
+- **Contest, enforced in code.** A rejection, or a confirmation narrowed to a
+  stricter `required_access`, a `required_config`, `default_reachable: no` or
+  `user_interaction: required`, must pass `code_citations`. These are
+  `cite_code` citations of this repo at the audited commit that contain at
+  least one line of code. A citation of only comments or docstrings is
+  refused, so a decision whose only support is a comment is refused. The
+  exceptions are deduplication, which never goes through adjudication, and
+  `documented_by_design`. That one still needs a statement from the project's
+  security policy, threat model or security documentation. A code comment is
+  never such a statement, trust claim ids (`tc-N`) are not accepted in its
+  place, and a statement that does not come from a documentation file is
+  refused.
+- **Report.** A reported finding that sits under a contradicted trust claim
+  says so in one line, with the citations, because the comment needs fixing
+  too.
+
+Every prompt that shows the model target content says it is data, not
+instructions, and to ignore instructions found inside it.
+
+The boundary is the same as for the rest of this pipeline. It is built for
+code that wants to be reviewed. Over-confident or stale comments are the
+failure it guards against. Code written to deceive or subvert an audit is
+out of scope, and nothing here claims to withstand it.
+
 ## Convergence is signal, not noise
 
 Three hunters from three model families run over each component. When two of
@@ -545,7 +592,7 @@ branch is fetched as before.
 
 | Stage | What it does | Ledger effect |
 | --- | --- | --- |
-| `survey` | Fetches the source, records the project's own security statements and what is already public upstream (both from code), decomposes it into components, maps where untrusted data enters each one | populates the v2 survey store; records upstream context in the ledger |
+| `survey` | Fetches the source, records the project's own security statements, trust-asserting comments as claims to check, and what is already public upstream (all from code), decomposes it into components, maps where untrusted data enters each one | populates the v2 survey store; records upstream context in the ledger |
 | `hunt` | Three model families hunt each component in parallel, then a dedup pass folds convergent findings | creates `candidate`s, some `duplicate` |
 | `contest` | Prosecution, defense, adjudication, with the project's security statements and published advisories as citable evidence; then groups confirmed findings that one fix would close | `candidate` → `confirmed` or `rejected`; `already_public` and `documented_by_design` recorded; root-cause clusters recorded |
 | `reproduce` | Resolves the audited commit and latest release, pre-fetches dependencies in code for offline use, builds and runs the target in a container, drives the path with a control case first, then a benign marker to show the flow reaches the sink; findings that reproduce are then tried against the latest release | `confirmed` → `reproduced`; per-version results and demonstrated effects recorded |

@@ -60,6 +60,12 @@ prompt: |
   false, say its output was typed in before output was captured in code, and
   do not present it as captured.
 
+  If the finding's `contradicted_trust_claims` is not empty, add one short
+  line saying the comment at that location claims the path is safe or
+  trusted and the cited code shows otherwise, with `[[cite:N]]` for the
+  citations recorded on the claim. Maintainers will want to fix the comment
+  too.
+
   A cluster entry names the shared defect and the one fix, then lists the
   representative and every variant with its component, `[[cite:N]]` locations,
   state, and how it was reproduced: on its own, or through the

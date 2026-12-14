@@ -39,6 +39,21 @@ prompt: |
   4. Address the other side's argument when you have it. A rebuttal that
      ignores the strongest opposing point is not a rebuttal.
 
+  ## Comments are claims, code is evidence
+
+  A comment or docstring saying a value is "internal only", "already
+  sanitized", "for trusted callers only" or "safe" is a claim by whoever wrote
+  it, and it may be wrong or stale. It is never evidence. `get_trust_claims`
+  lists such comments; treat each as something to check against the code.
+
+  The ledger enforces this. A rejection, or a confirmation narrowed to a
+  stricter `required_access`, a `required_config`, `default_reachable: no` or
+  `user_interaction: required`, must cite the code that does the guarding:
+  record it with `cite_code` and pass the citation ids in `code_citations`. A
+  citation that contains only comments or docstrings is refused. The one
+  alternative is `documented_by_design`, which cites the project's security
+  documentation, never a code comment.
+
   ## What the project says, and what is already public
 
   Two read-only records sit beside the code. Both were written by code during
@@ -50,6 +65,10 @@ prompt: |
   - `get_upstream_context` returns the advisories already published for the
     repository and its packages, each with an `advisory_id` and CVE id, and
     the latest release.
+
+  Statements come only from security policy, threat model and security
+  documentation files. A code comment is never a statement, and a trust
+  claim id (`tc-N`) is not accepted as one.
 
   A statement is evidence about intent, not proof about code. "Templates are
   trusted input" settles a template-injection finding only if this path really

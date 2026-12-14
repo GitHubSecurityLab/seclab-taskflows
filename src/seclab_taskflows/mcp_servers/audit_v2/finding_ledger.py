@@ -23,6 +23,7 @@ import re
 import sqlite3
 import zipfile
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastmcp import FastMCP
 from pydantic import Field
@@ -32,11 +33,15 @@ from sqlalchemy.orm import Session
 from .finding_ledger_models import (
     CONTEST_POSITIONS,
     CONTEST_ROLES,
+    ACCESS_AUTHENTICATED,
+    ACCESS_LOCAL,
+    ACCESS_PRIVILEGED,
     DEFAULT_REACHABILITY,
     DEMONSTRATED_EFFECTS,
     DEPENDENCY_STATUSES,
     EFFECT_REACHABILITY_ONLY,
     FINDING_STATES,
+    INTERACTION_REQUIRED,
     LATEST_RELEASE_STATUSES,
     MIN_EFFECT_EXCERPT_CHARS,
     OUTCOME_NOT_ATTEMPTED,
@@ -44,6 +49,7 @@ from .finding_ledger_models import (
     OUTCOME_REPRODUCED,
     POSITION_EXPLOITABLE,
     POSITION_NOT_EXPLOITABLE,
+    REACHABLE_NO,
     RELEASE_NONE,
     RELEASE_PREPARED,
     RELEASE_SAME_AS_AUDITED,
@@ -65,6 +71,7 @@ from .finding_ledger_models import (
     PUBLIC_BASIS_ADJUDICATOR,
     PUBLIC_BASIS_CWE_AND_LOCATION,
     UPSTREAM_STATUSES,
+    CLAIM_STATUSES,
     AuditReport,
     Base,
     ClusterMember,
@@ -76,6 +83,7 @@ from .finding_ledger_models import (
     ReproductionAttempt,
     ReproductionEffect,
     TargetVersion,
+    TrustClaimAnnotation,
     UpstreamAdvisory,
     UpstreamContext,
 )
@@ -85,9 +93,19 @@ from .capture_store import CaptureIntegrityError, CaptureStore
 from .report_render import check as check_report
 from .report_render import permalink
 from .report_render import render as render_report
-from .repo_survey_models import SURVEY_DB_FILENAME, SecurityStatement, security_statement_to_dict
+from .repo_survey_models import (
+    DOCUMENTATION_SUFFIXES,
+    STATEMENT_SOURCES,
+    SURVEY_DB_FILENAME,
+    TRUST_CLAIM_PREFIX,
+    SecurityStatement,
+    TrustClaim,
+    security_statement_to_dict,
+    trust_claim_to_dict,
+)
 from .repo_survey_models import Base as SurveyBase
 from .schema_init import open_state_engine
+from .trust_claims import has_code
 
 logging.basicConfig(
     level=logging.DEBUG,
@@ -177,6 +195,7 @@ def finding_to_dict(f):
         "user_interaction": f.user_interaction,
         "cwe": cwe,
         "disposition_reason": f.disposition_reason,
+        "adjudication_citations": _json_list(f.adjudication_citations),
         "already_public": _json_list(f.already_public),
         "documented_by_design": _json_list(f.documented_by_design),
         "duplicate_of": f.duplicate_of,
@@ -794,12 +813,14 @@ class FindingLedgerBackend:
                 CodeCitation.__table__,
                 AuditReport.__table__,
                 DependencyFetch.__table__,
+                TrustClaimAnnotation.__table__,
             ],
             # Columns added after the first release of the ledger. Attempts
             # recorded before per-version reproduction all ran against the
             # audited tree, so that is what their target defaults to.
             columns=[
                 ("finding", "already_public", "TEXT NOT NULL DEFAULT '[]'"),
+                ("finding", "adjudication_citations", "TEXT NOT NULL DEFAULT '[]'"),
                 # Findings adjudicated before the condition existed never
                 # recorded it, which is what "unknown" means.
                 ("finding", "user_interaction", "VARCHAR NOT NULL DEFAULT 'unknown'"),
@@ -831,13 +852,20 @@ class FindingLedgerBackend:
         if self._survey_engine is not None:
             self._survey_engine.dispose()
 
-    def _survey_statements(self, repo, ids=None) -> dict:
-        """The repo's survey security statements, keyed by id. Read-only."""
+    def _survey(self):
+        """The survey store's engine, opened on first use. Only read here."""
         if self._survey_engine is None:
             self._survey_engine = open_state_engine(
-                self.survey_dir, SURVEY_DB_FILENAME, SurveyBase, [SecurityStatement.__table__]
+                self.survey_dir,
+                SURVEY_DB_FILENAME,
+                SurveyBase,
+                [SecurityStatement.__table__, TrustClaim.__table__],
             )
-        with Session(self._survey_engine) as session:
+        return self._survey_engine
+
+    def _survey_statements(self, repo, ids=None) -> dict:
+        """The repo's survey security statements, keyed by id. Read-only."""
+        with Session(self._survey()) as session:
             query = session.query(SecurityStatement).filter(SecurityStatement.repo == repo)
             if ids is not None:
                 query = query.filter(SecurityStatement.id.in_(list(ids)))
@@ -849,6 +877,104 @@ class FindingLedgerBackend:
     @normalizes_repo
     def get_security_statements(self, repo):
         return list(self._survey_statements(repo).values())
+
+    def _survey_trust_claims(self, repo) -> dict:
+        """The repo's trust claims from the survey store, keyed by numeric id. Read-only."""
+        with Session(self._survey()) as session:
+            rows = session.query(TrustClaim).filter(TrustClaim.repo == repo).order_by(TrustClaim.id)
+            return {c.id: trust_claim_to_dict(c) for c in rows}
+
+    def _code_citations(self, session, repo, ids) -> list[dict]:
+        """Check citation ids are code evidence for this repo at the audited commit.
+
+        Each must be a citation the ledger recorded with ``cite_code`` for this
+        repo, pinned to the current audited commit, and must contain at least
+        one line that is not a comment or docstring: a reassuring comment is a
+        claim, not a guard.
+        """
+        try:
+            wanted = _unique(int(str(i).strip().lstrip("#")) for i in ids or [])
+        except ValueError:
+            msg = "code_citations takes citation_id integers from cite_code"
+            raise InvalidLedgerValueError(msg) from None
+        commit = self._audited_commit(session, repo)
+        found = []
+        for citation_id in wanted:
+            citation = session.get(CodeCitation, citation_id)
+            if citation is None or citation.repo != repo:
+                msg = f"citation {citation_id} is not a code citation recorded for {repo}; record one with cite_code"
+                raise InvalidLedgerValueError(msg)
+            if not commit or citation.commit != commit:
+                msg = f"citation {citation_id} is not pinned to the audited commit of {repo}"
+                raise InvalidLedgerValueError(msg)
+            if not has_code(citation.text, citation.path):
+                msg = (
+                    f"citation {citation_id} ({citation.path}:{citation.start_line}-"
+                    f"{citation.end_line}) is only comments or docstrings. A comment is a "
+                    f"claim, not evidence: cite the code that enforces the guard"
+                )
+                raise InvalidLedgerValueError(msg)
+            found.append(citation_to_dict(citation))
+        return found
+
+    @normalizes_repo
+    def get_trust_claims(self, repo, path_prefix=""):
+        """Trust claims, with the latest code-cited annotation of each, if any."""
+        claims = self._survey_trust_claims(repo)
+        prefix = (path_prefix or "").strip().strip("/")
+        with Session(self.engine) as session:
+            latest = {}
+            for note in (
+                session.query(TrustClaimAnnotation).filter_by(repo=repo).order_by(TrustClaimAnnotation.id)
+            ):
+                latest[note.claim_id] = note
+            citations = {c.id: citation_to_dict(c) for c in session.query(CodeCitation).filter_by(repo=repo)}
+        out = []
+        for claim_id, claim in claims.items():
+            if prefix and not (claim["path"] == prefix or claim["path"].startswith(prefix + "/")):
+                continue
+            note = latest.get(claim_id)
+            out.append(
+                {
+                    **claim,
+                    "status": note.status if note else "unverified",
+                    "citations": [
+                        {k: citations[i][k] for k in ("citation_id", "path", "start_line", "end_line", "permalink")}
+                        for i in (_json_list(note.citation_ids) if note else [])
+                        if i in citations
+                    ],
+                    "note": note.note if note else "",
+                }
+            )
+        return out
+
+    @normalizes_repo
+    def annotate_trust_claim(self, repo, trust_claim_id, status, citation_ids, note=""):
+        """Mark a trust claim verified or contradicted, only on the strength of cited code."""
+        status = _require(status, CLAIM_STATUSES, "status")
+        raw = str(trust_claim_id or "").strip()
+        if not raw.startswith(TRUST_CLAIM_PREFIX) or not raw[len(TRUST_CLAIM_PREFIX) :].isdigit():
+            msg = f"trust_claim_id must look like {TRUST_CLAIM_PREFIX}N, got {trust_claim_id!r}"
+            raise InvalidLedgerValueError(msg)
+        claim_id = int(raw[len(TRUST_CLAIM_PREFIX) :])
+        if claim_id not in self._survey_trust_claims(repo):
+            return f"No trust claim {raw} is recorded for {repo}"
+        with Session(self.engine) as session:
+            cited = self._code_citations(session, repo, citation_ids)
+            if not cited:
+                msg = "a trust claim can only be verified or contradicted by citing code (cite_code ids)"
+                raise InvalidLedgerValueError(msg)
+            session.add(
+                TrustClaimAnnotation(
+                    repo=repo,
+                    claim_id=claim_id,
+                    status=status,
+                    citation_ids=json.dumps([c["citation_id"] for c in cited]),
+                    note=note or "",
+                )
+            )
+            session.commit()
+        return f"Trust claim {raw} recorded as {status}, citing {', '.join(str(c['citation_id']) for c in cited)}"
 
     # -- writes ------------------------------------------------------------
 
@@ -987,6 +1113,7 @@ class FindingLedgerBackend:
         matches_advisory=None,
         documented_by_design=None,
         user_interaction="",
+        code_citations=None,
     ):
         """Resolve a contested finding. This is the only path to ``confirmed``.
 
@@ -1012,6 +1139,15 @@ class FindingLedgerBackend:
         cannot cite a source that does not exist. A reference to documentation
         backs a rejection or a narrowed confirmation; ``uncertain`` cannot rest
         on one. Each adjudication replaces the references the previous one made.
+
+        A rejection, or a confirmation narrowed to a stricter access level, a
+        required configuration, a path that is not reachable by default, or a
+        victim's action, must cite the code it relies on: ``code_citations``
+        names ``cite_code`` citations of this repo at the audited commit, and
+        a citation that is only comments or docstrings does not count. A
+        comment saying a value is trusted is a claim, not a guard. The one
+        alternative is ``documented_by_design``, which rests on the project's
+        own security documentation instead.
         """
         position = _require(position, CONTEST_POSITIONS, "position")
         advisory_refs = _references(matches_advisory, "matches_advisory")
@@ -1072,6 +1208,22 @@ class FindingLedgerBackend:
                     f"{', '.join(USER_INTERACTION)}). Use `unknown` for any of them "
                     f"if the code genuinely does not settle it."
                 )
+            narrows = position == POSITION_EXPLOITABLE and (
+                required_access in (ACCESS_AUTHENTICATED, ACCESS_PRIVILEGED, ACCESS_LOCAL)
+                or bool((required_config or "").strip())
+                or default_reachable == REACHABLE_NO
+                or user_interaction == INTERACTION_REQUIRED
+            )
+            cited = self._code_citations(session, repo, code_citations) if code_citations else []
+            if (position == POSITION_NOT_EXPLOITABLE or narrows) and not cited and not statement_refs:
+                what = "rejected" if position == POSITION_NOT_EXPLOITABLE else "confirmed in a narrowed form"
+                return (
+                    f"Finding {finding_id} cannot be {what} without code evidence. Record the "
+                    f"guard or trust boundary the decision relies on with `cite_code` and pass "
+                    f"the citation ids in code_citations. A comment, docstring or trust claim "
+                    f"saying the input is trusted or checked is not evidence. If the project's "
+                    f"own security documentation is what settles it, use documented_by_design."
+                )
             advisories = (
                 session.query(UpstreamAdvisory)
                 .filter_by(repo=repo)
@@ -1092,6 +1244,19 @@ class FindingLedgerBackend:
                     f"an advisory_id or cve_id from its list, or leave matches_advisory empty."
                 )
             statements = self._survey_statements(repo, statement_refs) if statement_refs else {}
+            not_docs = [
+                str(i)
+                for i, st in statements.items()
+                if st["source"] not in STATEMENT_SOURCES
+                or Path(st["path"]).suffix.lower() not in DOCUMENTATION_SUFFIXES
+            ]
+            if not_docs:
+                return (
+                    f"Finding {finding_id} was not adjudicated: statement "
+                    f"{', '.join(not_docs)} is not from the project's security documentation. "
+                    f"documented_by_design takes only statements from security policy, threat "
+                    f"model or security documentation files, never code comments."
+                )
             missing = [str(i) for i in statement_refs if i not in statements]
             if missing:
                 return (
@@ -1112,6 +1277,7 @@ class FindingLedgerBackend:
             else:
                 finding.state = STATE_CANDIDATE
             finding.disposition_reason = rationale or ""
+            finding.adjudication_citations = json.dumps([c["citation_id"] for c in cited])
             finding.documented_by_design = json.dumps(
                 [
                     {
@@ -1152,6 +1318,8 @@ class FindingLedgerBackend:
                 message += "; documented by design: statement " + ", ".join(
                     str(i) for i in statement_refs
                 )
+            if cited:
+                message += "; rests on code: citation " + ", ".join(str(c["citation_id"]) for c in cited)
             return message
 
     @normalizes_repo
@@ -1740,6 +1908,7 @@ class FindingLedgerBackend:
             session.query(CodeCitation).filter_by(repo=repo).delete()
             session.query(AuditReport).filter_by(repo=repo).delete()
             session.query(DependencyFetch).filter_by(repo=repo).delete()
+            session.query(TrustClaimAnnotation).filter_by(repo=repo).delete()
             # The versions and upstream context belong to the run being
             # cleared: the next run fetches the source again and resolves its
             # own.
@@ -1793,7 +1962,25 @@ class FindingLedgerBackend:
                 for a in view["attempts"]
             ]
             data["captures_verified"] = verified
-            return data
+            data["adjudication_evidence"] = [
+                {k: c[k] for k in ("citation_id", "path", "start_line", "end_line", "permalink")}
+                for c in (
+                    citation_to_dict(session.get(CodeCitation, i))
+                    for i in _json_list(finding.adjudication_citations)
+                    if session.get(CodeCitation, i) is not None
+                )
+            ]
+            repo = finding.repo
+            paths = {
+                _LINE_SUFFIX.sub("", str(location)).strip().removeprefix("./")
+                for location in _json_list(finding.locations)
+            }
+        data["contradicted_trust_claims"] = [
+            claim
+            for claim in self.get_trust_claims(repo)
+            if claim["status"] == "contradicted" and claim["path"] in paths
+        ]
+        return data
 
     def _read_captures(self, attempts):
         """The captures *attempts* cite, and whether the store verified.
@@ -2005,6 +2192,16 @@ def adjudicate_finding(
         ),
         default="",
     ),
+    code_citations: list[int] = Field(
+        description=(
+            "citation_id values from `cite_code` for the code this decision relies on: the "
+            "guard, check or trust boundary. Required to reject a finding, or to confirm it "
+            "narrowed (stricter required_access, a required_config, default_reachable no, or "
+            "user_interaction required), unless documented_by_design is what settles it. A "
+            "citation that is only comments or docstrings is refused: a comment is a claim."
+        ),
+        default_factory=list,
+    ),
     matches_advisory: list[str] = Field(
         description=(
             "Advisories from `get_upstream_context` that describe this same bug, by "
@@ -2046,6 +2243,7 @@ def adjudicate_finding(
             matches_advisory,
             documented_by_design,
             user_interaction,
+            code_citations,
         )
     except InvalidLedgerValueError as exc:
         return f"Error: {exc}"
@@ -2278,6 +2476,40 @@ def get_security_statements(
     those ids in `documented_by_design`. Read-only.
     """
     return json.dumps(backend.get_security_statements(process_repo(owner, repo)))
+
+
+@mcp.tool()
+def get_trust_claims(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+    path_prefix: str = Field(description="Optional directory or file to restrict to", default=""),
+):
+    """Get comments and docstrings that assert code is trusted, internal or safe.
+
+    These are claims extracted from the source by code, each with its path,
+    line and the function it sits next to. They are not evidence: a claim near
+    a sink is a reason to check the code harder. `status` says whether cited
+    code has verified or contradicted it.
+    """
+    return json.dumps(backend.get_trust_claims(process_repo(owner, repo), path_prefix))
+
+
+@mcp.tool()
+def annotate_trust_claim(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+    trust_claim_id: str = Field(description="The claim's id, like tc-12"),
+    status: str = Field(description="verified or contradicted"),
+    citation_ids: list[int] = Field(description="cite_code citation ids of the code that settles it"),
+    note: str = Field(description="One or two sentences on what the code shows", default=""),
+):
+    """Record whether the code bears out a trust claim. Requires citing code, never a comment."""
+    try:
+        return backend.annotate_trust_claim(
+            process_repo(owner, repo), trust_claim_id, status, citation_ids, note
+        )
+    except InvalidLedgerValueError as exc:
+        return f"Error: {exc}"
 
 
 @mcp.tool()

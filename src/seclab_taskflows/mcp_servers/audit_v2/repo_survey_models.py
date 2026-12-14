@@ -29,6 +29,10 @@ Base = declarative_base()
 # that a documented-by-design reference names a statement that exists.
 SURVEY_DB_FILENAME = "repo_survey.db"
 
+# File types a security statement can come from. Source code is never one of
+# them, so a code comment can never be cited as the project's documentation.
+DOCUMENTATION_SUFFIXES = {"", ".md", ".markdown", ".rst", ".txt", ".adoc"}
+
 # What kind of thing a component is. This is descriptive, not a taxonomy to
 # argue about; it exists so a hunter knows how the code is reached.
 KIND_APPLICATION = "application"
@@ -144,6 +148,26 @@ class SecurityStatement(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
+class TrustClaim(Base):
+    """A comment or docstring asserting that some code is trusted, internal or safe.
+
+    Extracted by code from the source, never written by a model. It is a claim
+    to check, not evidence: whether it holds is decided by citing code, in the
+    ledger.
+    """
+
+    __tablename__ = "trust_claim_v2"
+
+    id = Column(Integer, primary_key=True)
+    repo = Column(String, index=True, nullable=False)
+    path = Column(String, nullable=False)
+    line = Column(Integer, nullable=False)
+    kind = Column(String, nullable=False)
+    symbol = Column(String, default="")
+    text = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 # These projections are the wire contract the taskflows declare `outputs` against,
 # so they live here, importable without starting a server or opening a database.
 def component_to_dict(c: Component) -> dict:
@@ -184,4 +208,21 @@ def security_statement_to_dict(s: SecurityStatement) -> dict:
         "start_line": s.start_line,
         "end_line": s.end_line,
         "text": s.text,
+    }
+
+
+TRUST_CLAIM_PREFIX = "tc-"
+
+
+def trust_claim_to_dict(c: TrustClaim) -> dict:
+    # A distinct id form, so a trust claim can never be mistaken for a security
+    # statement, whose ids are plain integers.
+    return {
+        "trust_claim_id": f"{TRUST_CLAIM_PREFIX}{c.id}",
+        "repo": c.repo,
+        "path": c.path,
+        "line": c.line,
+        "kind": c.kind,
+        "symbol": c.symbol,
+        "text": c.text,
     }

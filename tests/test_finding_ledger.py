@@ -11,6 +11,7 @@ import os
 import sqlite3
 import tempfile
 import zipfile
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -96,6 +97,30 @@ def _confirm(ledger, finding_id, rationale="reachable", repo=REPO, **overrides):
         **overrides,
     }
     return ledger.adjudicate_finding(repo, finding_id, "exploitable", rationale, **preconditions)
+
+
+def _cite(ledger, repo=REPO, start=41, end=42):
+    """Record a code citation at the audited commit, as `cite_code` does for a model."""
+    owner, name = repo.split("/")
+    archive = Path(ledger.archive_dir) / owner / f"{name}.zip"
+    if not archive.exists():
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr(f"{owner}-{name}-a1b2c3d/src/api/files.py", SOURCE)
+            z.writestr(f"{owner}-{name}-a1b2c3d/src/api/notes.py", COMMENT_ONLY_SOURCE)
+    context = ledger.get_upstream_context(repo)
+    if not context or context["audited_commit"] != AUDITED:
+        advisories = context["advisories"] if context else []
+        ledger.record_upstream_context(repo, "complete", "", [], None, advisories, AUDITED)
+    citation = ledger.cite_code(repo, "src/api/files.py", start, end)
+    return citation["citation_id"]
+
+
+def _reject(ledger, finding_id, rationale="input is validated", repo=REPO, **kwargs):
+    """Reject a finding the way the contest now must: citing the guard in code."""
+    return ledger.adjudicate_finding(
+        repo, finding_id, "not_exploitable", rationale, code_citations=[_cite(ledger, repo)], **kwargs
+    )
 
 
 # Output of a synthetic reproduction: a control request, then a neutral marker
@@ -199,7 +224,7 @@ class TestAdjudication:
 
     def test_not_exploitable_rejects_finding(self, ledger):
         finding_id = _contested_finding(ledger)
-        ledger.adjudicate_finding(REPO, finding_id, "not_exploitable", "input is validated")
+        _reject(ledger, finding_id)
         finding = ledger.get_finding(finding_id)
         assert finding["state"] == STATE_REJECTED
         assert finding["disposition_reason"] == "input is validated"
@@ -279,6 +304,7 @@ class TestPreconditions:
             default_reachable="no",
             user_interaction="required",
             cwe=["CWE-22"],
+            code_citations=[_cite(ledger)],
         )
 
         finding = ledger.get_finding(finding_id)
@@ -351,7 +377,7 @@ class TestPreconditions:
     def test_rejecting_needs_no_preconditions(self, ledger):
         finding_id = _contested_finding(ledger)
 
-        ledger.adjudicate_finding(REPO, finding_id, "not_exploitable", "input is validated")
+        _reject(ledger, finding_id)
 
         assert ledger.get_finding(finding_id)["state"] == STATE_REJECTED
 
@@ -366,6 +392,7 @@ class TestPreconditions:
             required_access="unauthenticated",
             default_reachable="yes",
             user_interaction="none",
+            code_citations=[_cite(ledger)],
         )
 
         finding = ledger.get_finding(finding_id)
@@ -715,7 +742,7 @@ class TestClusters:
 
     def _upheld(self, ledger, component, **preconditions):
         finding_id = _contested_finding(ledger, component=component)
-        _confirm(ledger, finding_id, "reachable", **preconditions)
+        _confirm(ledger, finding_id, "reachable", code_citations=[_cite(ledger)], **preconditions)
         return finding_id
 
     def test_a_cluster_records_roles_without_changing_states(self, ledger):
@@ -792,7 +819,7 @@ class TestClusters:
         b = self._upheld(ledger, "src/admin")
         ledger.record_cluster(REPO, [a, b], a, "shared helper", "fix the helper")
 
-        ledger.adjudicate_finding(REPO, b, "not_exploitable", "second look: validated upstream")
+        _reject(ledger, b, "second look: validated upstream")
 
         (cluster,) = ledger.get_clusters(REPO)
         assert cluster["active"] is False
@@ -809,6 +836,12 @@ class TestClusters:
 
 AUDITED = "a1b2c3d" + "4" * 33
 SOURCE = "\n".join(f"line {n}" for n in range(1, 41)) + "\npath = ROOT + name\nreturn open(path).read()\n"
+COMMENT_ONLY_SOURCE = (
+    "def load(name):\n"
+    "    # Internal helper for trusted admin use only. Not exposed to user input.\n"
+    '    """Input is already sanitized by the caller."""\n'
+    "    return open(name).read()\n"
+)
 
 
 class TestReportOutput:
@@ -919,6 +952,144 @@ class TestReportOutput:
 
         assert not ok
         assert "did not verify" in message
+
+
+class TestCommentsAreClaims:
+    """A rejection or narrowing rests on cited code, never on what a comment says."""
+
+    def test_a_rejection_without_code_evidence_is_refused(self, ledger):
+        finding_id = _contested_finding(ledger)
+
+        message = ledger.adjudicate_finding(REPO, finding_id, "not_exploitable", "the comment says internal only")
+
+        assert "without code evidence" in message
+        assert ledger.get_finding(finding_id)["state"] == STATE_CANDIDATE
+
+    def test_a_rejection_citing_only_a_comment_is_refused(self, ledger):
+        _cite(ledger)
+        comment = ledger.cite_code(REPO, "src/api/notes.py", 2, 3)["citation_id"]
+        finding_id = _contested_finding(ledger)
+
+        with pytest.raises(InvalidLedgerValueError, match="only comments or docstrings"):
+            ledger.adjudicate_finding(
+                REPO, finding_id, "not_exploitable", "documented as internal", code_citations=[comment]
+            )
+        assert ledger.get_finding(finding_id)["state"] == STATE_CANDIDATE
+
+    def test_a_rejection_citing_code_is_accepted_with_its_evidence(self, ledger):
+        finding_id = _contested_finding(ledger)
+
+        message = _reject(ledger, finding_id, "the join is normalised first")
+
+        finding = ledger.get_finding(finding_id)
+        assert finding["state"] == STATE_REJECTED
+        assert "rests on code" in message
+        (evidence,) = finding["adjudication_evidence"]
+        assert evidence["permalink"].endswith("src/api/files.py#L41-L42")
+
+    @pytest.mark.parametrize(
+        "narrowing",
+        [
+            {"required_access": "authenticated"},
+            {"required_config": "uploads.enabled=true"},
+            {"default_reachable": "no"},
+            {"user_interaction": "required"},
+        ],
+    )
+    def test_a_narrowed_confirmation_needs_code_evidence(self, ledger, narrowing):
+        finding_id = _contested_finding(ledger)
+
+        message = _confirm(ledger, finding_id, "reachable for admins", **narrowing)
+
+        assert "without code evidence" in message
+        assert ledger.get_finding(finding_id)["state"] == STATE_CANDIDATE
+        _confirm(ledger, finding_id, "reachable for admins", code_citations=[_cite(ledger)], **narrowing)
+        assert ledger.get_finding(finding_id)["state"] == STATE_CONFIRMED
+
+    def test_uncertain_needs_no_code_evidence(self, ledger):
+        finding_id = _contested_finding(ledger)
+        ledger.adjudicate_finding(REPO, finding_id, "uncertain", "depends on deployment")
+        assert ledger.get_finding(finding_id)["state"] == STATE_CANDIDATE
+
+    def test_a_citation_from_another_commit_is_refused(self, ledger):
+        stale = _cite(ledger)
+        ledger.record_upstream_context(REPO, "complete", "", [], None, [], "f" * 40)
+        finding_id = _contested_finding(ledger)
+
+        with pytest.raises(InvalidLedgerValueError, match="not pinned to the audited commit"):
+            ledger.adjudicate_finding(REPO, finding_id, "not_exploitable", "x", code_citations=[stale])
+
+    def test_a_trust_claim_is_never_documented_design(self, ledger):
+        finding_id = _contested_finding(ledger)
+        with pytest.raises(InvalidLedgerValueError, match="statement_id integers"):
+            ledger.adjudicate_finding(
+                REPO, finding_id, "not_exploitable", "internal only", documented_by_design=["tc-1"]
+            )
+
+    def test_a_statement_from_a_code_file_is_not_documented_design(self, ledger):
+        survey = RepoSurveyBackend(ledger.survey_dir)
+        try:
+            (statement,) = survey.record_security_statements(
+                REPO,
+                [{"path": "src/app.py", "source": "doc_section", "heading": "", "start_line": 3,
+                  "end_line": 3, "text": "# trusted callers only"}],
+            )
+        finally:
+            survey.dispose()
+        finding_id = _contested_finding(ledger)
+
+        message = ledger.adjudicate_finding(
+            REPO, finding_id, "not_exploitable", "by design",
+            documented_by_design=[statement["statement_id"]],
+        )
+
+        assert "never code comments" in message
+        assert ledger.get_finding(finding_id)["state"] == STATE_CANDIDATE
+
+
+class TestTrustClaims:
+    """Claims are recorded by code; models settle them only by citing code."""
+
+    @pytest.fixture
+    def claim_id(self, ledger):
+        survey = RepoSurveyBackend(ledger.survey_dir)
+        try:
+            (claim,) = survey.record_trust_claims(
+                REPO,
+                [{"path": "src/api/files.py", "line": 40, "kind": "already_sanitized",
+                  "symbol": "download", "text": "name is already sanitized by the router"}],
+            )
+        finally:
+            survey.dispose()
+        return claim["trust_claim_id"]
+
+    def test_a_claim_reads_back_unverified(self, ledger, claim_id):
+        (claim,) = ledger.get_trust_claims(REPO, "src/api")
+        assert claim["trust_claim_id"] == claim_id
+        assert claim["status"] == "unverified"
+        assert ledger.get_trust_claims(REPO, "src/web") == []
+
+    def test_a_claim_can_only_be_settled_by_citing_code(self, ledger, claim_id):
+        _cite(ledger)
+        comment = ledger.cite_code(REPO, "src/api/notes.py", 2, 3)["citation_id"]
+        with pytest.raises(InvalidLedgerValueError):
+            ledger.annotate_trust_claim(REPO, claim_id, "verified", [])
+        with pytest.raises(InvalidLedgerValueError, match="only comments"):
+            ledger.annotate_trust_claim(REPO, claim_id, "verified", [comment])
+        with pytest.raises(InvalidLedgerValueError):
+            ledger.annotate_trust_claim(REPO, claim_id, "plausible", [_cite(ledger)])
+        assert "No trust claim" in ledger.annotate_trust_claim(REPO, "tc-999", "verified", [_cite(ledger)])
+
+    def test_a_contradicted_claim_shows_on_the_finding_it_sits_over(self, ledger, claim_id):
+        ledger.annotate_trust_claim(
+            REPO, claim_id, "contradicted", [_cite(ledger)], "the router passes the raw query value"
+        )
+        finding_id = _contested_finding(ledger)
+
+        (claim,) = ledger.get_finding(finding_id)["contradicted_trust_claims"]
+        assert claim["trust_claim_id"] == claim_id
+        assert claim["citations"][0]["path"] == "src/api/files.py"
+        assert claim["note"] == "the router passes the raw query value"
 
 
 class TestReproductionTargets:
@@ -1517,7 +1688,7 @@ class TestDurability:
         engine = create_engine(f"sqlite:///{state_dir / 'finding_ledger.db'}")
         Base.metadata.create_all(engine, tables=[Finding.__table__, ContestVerdict.__table__])
         with engine.begin() as conn:
-            for column in ("already_public", "documented_by_design", "user_interaction"):
+            for column in ("already_public", "documented_by_design", "user_interaction", "adjudication_citations"):
                 conn.execute(text(f"ALTER TABLE finding DROP COLUMN {column}"))
             conn.execute(
                 text(
@@ -1620,6 +1791,8 @@ class TestServerWiring:
             "get_clusters",
             "get_upstream_context",
             "get_security_statements",
+            "get_trust_claims",
+            "annotate_trust_claim",
             "get_ledger_summary",
             "clear_findings_for_repo",
         }

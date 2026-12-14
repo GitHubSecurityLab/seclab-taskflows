@@ -31,6 +31,7 @@ from pathlib import Path
 from ..utils import normalize_repo
 from .repo_survey import backend as survey_backend
 from .repo_survey_models import (
+    DOCUMENTATION_SUFFIXES,
     STATEMENT_DOC_SECTION,
     STATEMENT_SECURITY_DOCS,
     STATEMENT_SECURITY_POLICY,
@@ -60,7 +61,7 @@ SKIP_DIRS = {
     "__pycache__",
 }
 DOC_DIRS = {"doc", "docs", "documentation"}
-DOC_SUFFIXES = {"", ".md", ".markdown", ".rst", ".txt", ".adoc"}
+DOC_SUFFIXES = DOCUMENTATION_SUFFIXES
 
 _SECURITY_POLICY = re.compile(r"^security(\.[a-z]+)?$", re.IGNORECASE)
 _THREAT_MODEL = re.compile(r"^threat[-_ ]?model", re.IGNORECASE)
