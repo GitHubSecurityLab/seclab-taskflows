@@ -18,6 +18,13 @@ toolbox YAML's ``server_params.env`` block):
 - ``CONTAINER_TIMEOUT`` — default per-command timeout in seconds (default 30).
 - ``CONTAINER_PERSIST`` — reuse a deterministic container across runs when truthy.
 - ``CONTAINER_PERSIST_KEY`` — extra key to distinguish persistent containers.
+  A persistent container started under a key is also labelled
+  ``seclab-taskflows.persist-key=<key>``, so whoever chose the key can find and
+  remove exactly those containers.
+- ``CONTAINER_READONLY_MOUNTS``: optional extra read-only bind mounts, as
+  comma-separated ``host_path:container_path`` pairs with absolute paths.
+- ``CONTAINER_ENV_FILE``: optional host path of a ``KEY=VALUE`` file whose
+  variables are set in the container (``docker run --env-file``).
 - ``CONTAINER_NETWORK`` — Docker network for the container. Defaults to
   ``none`` so the container is egress-locked. Set it to ``bridge``, ``host``, or
   a user-defined network to enable networking.
@@ -54,6 +61,7 @@ import logging
 import os
 import subprocess
 import uuid
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastmcp import FastMCP
@@ -88,6 +96,9 @@ CONTAINER_WORKSPACE_MOUNT_MODE = (
 CONTAINER_TIMEOUT = int(os.environ.get("CONTAINER_TIMEOUT", "30"))
 CONTAINER_PERSIST = os.environ.get("CONTAINER_PERSIST", "").lower() in ("1", "true", "yes")
 CONTAINER_PERSIST_KEY = os.environ.get("CONTAINER_PERSIST_KEY", "")
+# Both opt-in: unset, the container is started exactly as before.
+CONTAINER_READONLY_MOUNTS = os.environ.get("CONTAINER_READONLY_MOUNTS", "").strip()
+CONTAINER_ENV_FILE = os.environ.get("CONTAINER_ENV_FILE", "").strip()
 # Docker network mode for the container. Defaults to "none" so containers are
 # egress-locked (no network access) unless a caller explicitly opts in by
 # setting CONTAINER_NETWORK to a network name such as "bridge", "host", or a
@@ -110,6 +121,7 @@ _SUPPORTED_TRANSPORTS = ("stdio", "http", "streamable-http", "sse")
 
 _DEFAULT_WORKDIR = "/workspace"
 _DOCKER_TIMEOUT = 30
+PERSIST_KEY_LABEL = "seclab-taskflows.persist-key"
 
 
 def _persistent_name() -> str:
@@ -137,6 +149,13 @@ def _persistent_name() -> str:
         key_material += f":ws={CONTAINER_WORKSPACE_MOUNT_MODE}"
     if CONTAINER_PERSIST_KEY:
         key_material += f":{CONTAINER_PERSIST_KEY}"
+    # Like the mount mode, these only enter the name when set, so existing
+    # persistent containers keep their names; a container started with other
+    # mounts or environment is never reused.
+    if CONTAINER_READONLY_MOUNTS:
+        key_material += f":ro={CONTAINER_READONLY_MOUNTS}"
+    if CONTAINER_ENV_FILE:
+        key_material += f":env={CONTAINER_ENV_FILE}"
     digest = hashlib.sha256(key_material.encode()).hexdigest()[:12]
     return f"seclab-persist-{digest}"
 
@@ -179,6 +198,26 @@ def _remove_container(name: str) -> None:
         logging.exception("docker rm timed out for %s after %ds", name, _DOCKER_TIMEOUT)
 
 
+def _readonly_mounts() -> list[tuple[str, str]]:
+    """Parse CONTAINER_READONLY_MOUNTS, refusing anything ambiguous."""
+    mounts = []
+    for entry in filter(None, (e.strip() for e in CONTAINER_READONLY_MOUNTS.split(","))):
+        host_path, sep, container_path = entry.partition(":")
+        if (
+            not sep
+            or ":" in container_path
+            or not host_path.startswith("/")
+            or not container_path.startswith("/")
+        ):
+            msg = (
+                f"CONTAINER_READONLY_MOUNTS entry {entry!r} must be "
+                f"host_path:container_path with absolute paths and no other colon"
+            )
+            raise RuntimeError(msg)
+        mounts.append((host_path, container_path))
+    return mounts
+
+
 def _start_container() -> str:
     """Start the Docker container and return its name."""
     if not CONTAINER_IMAGE:
@@ -187,6 +226,7 @@ def _start_container() -> str:
     if CONTAINER_WORKSPACE and ":" in CONTAINER_WORKSPACE:
         msg = f"CONTAINER_WORKSPACE must not contain a colon: {CONTAINER_WORKSPACE!r}"
         raise RuntimeError(msg)
+    readonly_mounts = _readonly_mounts()
 
     if CONTAINER_PERSIST:
         name = _persistent_name()
@@ -201,8 +241,16 @@ def _start_container() -> str:
     cmd = ["docker", "run", "-d", "--name", name, "--network", CONTAINER_NETWORK]
     if not CONTAINER_PERSIST:
         cmd.append("--rm")
+    elif CONTAINER_PERSIST_KEY:
+        # The name is a hash and cannot be matched by key, so the label is the
+        # only way a caller can scope cleanup to the containers it caused.
+        cmd += ["--label", f"{PERSIST_KEY_LABEL}={CONTAINER_PERSIST_KEY}"]
     if CONTAINER_WORKSPACE:
         cmd += ["-v", f"{CONTAINER_WORKSPACE}:/workspace:{CONTAINER_WORKSPACE_MOUNT_MODE}"]
+    for host_path, container_path in readonly_mounts:
+        cmd += ["-v", f"{host_path}:{container_path}:ro"]
+    if CONTAINER_ENV_FILE:
+        cmd += ["--env-file", CONTAINER_ENV_FILE]
     cmd += [CONTAINER_IMAGE, "tail", "-f", "/dev/null"]
     logging.debug(f"Starting container: {' '.join(cmd)}")
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=_DOCKER_TIMEOUT)
@@ -240,6 +288,49 @@ def _stop_container() -> None:
 atexit.register(_stop_container)
 
 
+@dataclass
+class ExecResult:
+    """What one command produced. ``returncode`` is None when it timed out."""
+
+    stdout: str
+    stderr: str
+    returncode: int | None
+    timed_out: bool
+
+
+def ensure_container() -> str:
+    """Start the managed container if needed and return its name.
+
+    Raises RuntimeError when the container cannot be started.
+    """
+    global _container_name
+    if _container_name is None:
+        _container_name = _start_container()
+    return _container_name
+
+
+def exec_in_container(
+    command: str,
+    timeout: int = CONTAINER_TIMEOUT,
+    workdir: str = _DEFAULT_WORKDIR,
+    errors: str | None = None,
+) -> ExecResult:
+    """Run *command* in the managed container and return its streams separately.
+
+    This is the execution path behind ``container_shell_exec``, exposed so a
+    server that wraps this one (for example to record what ran) executes
+    commands exactly the same way. ``errors`` is passed to the output decoder.
+    """
+    name = ensure_container()
+    cmd = ["docker", "exec", "-w", workdir, name, "bash", "-c", command]
+    logging.debug(f"Executing: {' '.join(cmd)}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors=errors)
+    except subprocess.TimeoutExpired:
+        return ExecResult("", "", None, True)
+    return ExecResult(result.stdout or "", result.stderr or "", result.returncode, False)
+
+
 @mcp.tool()
 def container_shell_exec(
     command: Annotated[str, Field(description="Shell command to execute inside the container")],
@@ -247,18 +338,11 @@ def container_shell_exec(
     workdir: Annotated[str, Field(description="Working directory inside the container")] = _DEFAULT_WORKDIR,
 ) -> str:
     """Execute a shell command inside the managed Docker container."""
-    global _container_name
-    if _container_name is None:
-        try:
-            _container_name = _start_container()
-        except RuntimeError as e:
-            return f"Failed to start container: {e}"
-
-    cmd = ["docker", "exec", "-w", workdir, _container_name, "bash", "-c", command]
-    logging.debug(f"Executing: {' '.join(cmd)}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+        result = exec_in_container(command, timeout, workdir)
+    except RuntimeError as e:
+        return f"Failed to start container: {e}"
+    if result.timed_out:
         return f"[exit code: timeout after {timeout}s]"
 
     output = result.stdout

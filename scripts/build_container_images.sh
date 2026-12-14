@@ -6,7 +6,7 @@
 # Must be run from the root of the seclab-taskflows repository.
 # Images must be rebuilt whenever a Dockerfile changes.
 #
-# Usage: ./scripts/build_container_images.sh [base|malware|network|source-access|sast|all]
+# Usage: ./scripts/build_container_images.sh [base|malware|network|source-access|sast|reproduction|all]
 #   default: all
 #
 # Environment:
@@ -65,6 +65,10 @@ build_sast() {
     build_image seclab-shell-sast sast --build-arg "BASE_IMAGE=${BASE_IMAGE}"
 }
 
+build_reproduction() {
+    build_image seclab-shell-reproduction reproduction --build-arg "BASE_IMAGE=${BASE_IMAGE}"
+}
+
 target="${1:-all}"
 
 case "$target" in
@@ -86,16 +90,21 @@ case "$target" in
         build_base
         build_sast
         ;;
+    reproduction)
+        build_base
+        build_reproduction
+        ;;
     all)
         build_base
         build_malware
         build_network
         build_source_access
         build_sast
+        build_reproduction
         ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Usage: $0 [base|malware|network|source-access|sast|all]" >&2
+        echo "Usage: $0 [base|malware|network|source-access|sast|reproduction|all]" >&2
         exit 1
         ;;
 esac

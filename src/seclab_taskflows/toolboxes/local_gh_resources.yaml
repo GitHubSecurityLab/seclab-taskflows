@@ -11,4 +11,6 @@ server_params:
   env:
     GH_TOKEN: "{{ env('GH_TOKEN') }}"
     LOCAL_GH_DIR: "{{ env('DATA_DIR') }}"
+    # Optional: fetch at this commit SHA, tag or branch instead of the default branch.
+    SECLAB_SOURCE_REF: "{{ env('SECLAB_SOURCE_REF', required=False) }}"
     LOG_DIR: "{{ env('LOG_DIR') }}"

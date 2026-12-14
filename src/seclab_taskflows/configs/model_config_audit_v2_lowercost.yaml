@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: GitHub, Inc.
+# SPDX-License-Identifier: MIT
+
+# Lower-cost model assignment for the audit v2 pipeline.
+#
+# Same stage names as model_config_audit_v2, so it is a drop-in replacement via
+# `-c seclab_taskflows.configs.model_config_audit_v2_lowercost`. Cross-family
+# diversity is preserved where it matters most (hunt breadth and an
+# independent adjudicator), and every slot but one uses a lighter model.
+#
+# The exception is reproduction. It needs a model that completes the agentic
+# tool loop on reachability tasks, driving the target in a container rather
+# than describing what it would do, so it keeps the same model as the main
+# config.
+
+seclab-taskflow-agent:
+  version: "1.0"
+  filetype: model_config
+models:
+  general_tasks: gpt-6-luna
+  survey: gpt-6-luna
+  hunt_gpt: gpt-6-luna
+  hunt_claude: claude-sonnet-5.5
+  hunt_gemini: gemini-4-neon
+  prosecution: gpt-6-luna
+  defense: claude-sonnet-5.5
+  adjudication: gemini-4-neon
+  reproduction: claude-mythos-5.2
+  reporting: gpt-6-luna
+model_settings:
+  general_tasks:
+    backend: openai_agents
+    api_type: responses
+  survey:
+    backend: openai_agents
+    api_type: responses
+  hunt_gpt:
+    backend: openai_agents
+    api_type: responses
+    reasoning:
+      effort: high
+  hunt_claude:
+    backend: anthropic_sdk
+    api_type: messages
+    reasoning:
+      effort: high
+  hunt_gemini:
+    backend: openai_agents
+    api_type: chat_completions
+  prosecution:
+    backend: openai_agents
+    api_type: responses
+    reasoning:
+      effort: high
+  defense:
+    backend: anthropic_sdk
+    api_type: messages
+    reasoning:
+      effort: high
+  adjudication:
+    backend: openai_agents
+    api_type: chat_completions
+  reproduction:
+    backend: anthropic_sdk
+    api_type: messages
+    reasoning:
+      effort: high
+  reporting:
+    backend: openai_agents
+    api_type: responses

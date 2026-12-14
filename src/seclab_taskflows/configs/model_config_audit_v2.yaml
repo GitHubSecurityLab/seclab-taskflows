@@ -1,0 +1,118 @@
+# SPDX-FileCopyrightText: GitHub, Inc.
+# SPDX-License-Identifier: MIT
+
+# Model assignment for the audit v2 pipeline.
+#
+# The stage names below are chosen so that models can be swapped per stage
+# without editing any taskflow. Two properties are deliberate:
+#
+# 1. The three hunt slots come from three different model families. Models in
+#    the same family tend to miss the same things, so mixing families buys
+#    real coverage rather than three correlated opinions.
+#
+# 2. The adjudicator belongs to a different family than either advocate, so it
+#    is never grading an argument written by a sibling model.
+#
+# Swap any entry for a different model if your entitlements differ; nothing in
+# the taskflows depends on a specific provider.
+#
+# Three things to check when swapping.
+#
+# Backend. Each family is driven through its own SDK: Claude over the native
+# Anthropic Messages API (`anthropic_sdk`), everything else over the OpenAI
+# surface (`openai_agents`). All of it still goes to CAPI; the backend only
+# decides which wire protocol is spoken. `backend` is set explicitly on every
+# slot rather than left to the default, so a slot's provider and its SDK
+# cannot drift apart unnoticed.
+#
+# Endpoint. Most models are served from exactly one endpoint, and asking for
+# the wrong one fails the whole stage with "model X is not accessible via the
+# /chat/completions endpoint". The slots below use `responses` for the GPT
+# models, chat completions for the Gemini models, and the native
+# `/v1/messages` surface (`api_type: messages`) for the Claude models.
+# `responses` is the newer API and is preferred wherever a model offers it.
+# Check a new model on the endpoint you give it before relying on it.
+#
+# Tool calls. Every analysis slot works by calling tools: filing findings,
+# recording verdicts, driving a container. A model that answers in prose
+# instead leaves the stage with nothing recorded, so check that a candidate
+# actually makes the slot's tool calls on a vulnerability-analysis prompt
+# before swapping it in.
+#
+# Reasoning effort is set on every slot that supports it, including the
+# Anthropic ones, where the backend turns it into adaptive thinking.
+
+seclab-taskflow-agent:
+  version: "1.0"
+  filetype: model_config
+models:
+  # High-volume bookkeeping: fetching, clearing, summarising ledger state and
+  # applying attribution. Not a reasoning slot, but it drives tool calls in a
+  # loop, so it is not the smallest model either.
+  general_tasks: gpt-6-luna
+  # Attack-surface mapping and component inventory. Everything downstream hunts
+  # only what this stage found, so it is not a place to economise.
+  survey: gpt-6.2-sol
+  # Three independent hunters, one per family, each the strongest code-analysis
+  # model that family currently serves.
+  hunt_gpt: gpt-6.2-sol
+  hunt_claude: claude-mythos-5.2
+  hunt_gemini: gemini-4-argon
+  # Adversarial contest. Advocates are strong; the judge is from the one family
+  # that writes neither argument, so it is never grading a sibling's case.
+  prosecution: gpt-6.2-sol
+  defense: claude-mythos-5.2
+  adjudication: gemini-4-argon
+  # Dynamic reachability validation is long-horizon tool use inside a
+  # container: the stage has to actually drive the target and observe the flow
+  # reach the sink, not describe it. This slot uses a model that completes that
+  # agentic tool loop on reachability tasks; models that answered in prose
+  # without calling the container tools were not used here.
+  reproduction: claude-mythos-5.2
+  # Final write-up.
+  reporting: gpt-6.2-sol
+model_settings:
+  general_tasks:
+    backend: openai_agents
+    api_type: responses
+  survey:
+    backend: openai_agents
+    api_type: responses
+    reasoning:
+      effort: medium
+  hunt_gpt:
+    backend: openai_agents
+    api_type: responses
+    reasoning:
+      effort: high
+  hunt_claude:
+    backend: anthropic_sdk
+    api_type: messages
+    reasoning:
+      effort: high
+  hunt_gemini:
+    backend: openai_agents
+    api_type: chat_completions
+  prosecution:
+    backend: openai_agents
+    api_type: responses
+    reasoning:
+      effort: high
+  defense:
+    backend: anthropic_sdk
+    api_type: messages
+    reasoning:
+      effort: high
+  adjudication:
+    backend: openai_agents
+    api_type: chat_completions
+  reproduction:
+    backend: anthropic_sdk
+    api_type: messages
+    reasoning:
+      effort: high
+  reporting:
+    backend: openai_agents
+    api_type: responses
+    reasoning:
+      effort: medium
