@@ -548,7 +548,7 @@ branch is fetched as before.
 | `survey` | Fetches the source, records the project's own security statements and what is already public upstream (both from code), decomposes it into components, maps where untrusted data enters each one | populates the v2 survey store; records upstream context in the ledger |
 | `hunt` | Three model families hunt each component in parallel, then a dedup pass folds convergent findings | creates `candidate`s, some `duplicate` |
 | `contest` | Prosecution, defense, adjudication, with the project's security statements and published advisories as citable evidence; then groups confirmed findings that one fix would close | `candidate` → `confirmed` or `rejected`; `already_public` and `documented_by_design` recorded; root-cause clusters recorded |
-| `reproduce` | Resolves the audited commit and latest release, builds and runs the target in a container, drives the path with a control case first, then a benign marker to show the flow reaches the sink; findings that reproduce are then tried against the latest release | `confirmed` → `reproduced`; per-version results and demonstrated effects recorded |
+| `reproduce` | Resolves the audited commit and latest release, pre-fetches dependencies in code for offline use, builds and runs the target in a container, drives the path with a control case first, then a benign marker to show the flow reaches the sink; findings that reproduce are then tried against the latest release | `confirmed` → `reproduced`; per-version results and demonstrated effects recorded |
 | `report` | Writes the report with every code reference and output as a ledger placeholder, verifies it against the ledger, submits it for rendering and a code check, and fails if the kept report does not pass a final deterministic check | records code citations and the accepted report; no state changes |
 
 Each stage is a separate taskflow because each is expensive and each ends at a
@@ -558,6 +558,77 @@ Stage state lives in the ledger rather than in taskflow outputs for a concrete
 reason: multi-model tasks do not feed the implicit last-tool-result channel, so
 a fan-out across model families has nowhere else to meet. The ledger is that
 meeting point, and it happens to also be the thing that survives a crash.
+
+## Offline dependencies for reproduction
+
+Reproduction never gets network, but most real targets cannot be built without
+their dependencies. So the reproduce stage starts with a shell step,
+`dependency_cache.py`, that fetches them first, outside the reproduction
+container, and records the result in the ledger from code.
+
+- It reads the manifests and lockfiles at the root of the audited tree, and of
+  the latest-release tree when one was prepared: `go.mod`/`go.sum`;
+  `uv.lock`, `poetry.lock`, `Pipfile.lock`, `requirements*.txt` or
+  `pyproject.toml`; `package.json` with `package-lock.json`, `yarn.lock` or
+  `pnpm-lock.yaml`; `pom.xml`; `build.gradle(.kts)`; `Cargo.toml`/`Cargo.lock`;
+  `Gemfile.lock`.
+- Each ecosystem is fetched in its own throwaway container with network, using
+  the reproduction image so artifacts match the toolchain. The tree is mounted
+  read-only and copied inside the container where a tool needs to write; only
+  the cache directory, `$DATA_DIR/dependency_cache/<version>/`, is writable.
+- Where a lockfile exists it decides the versions: `go mod download` into a
+  module cache; `pip download --only-binary=:all:` of the locked closure into
+  a wheel directory (or the declared requirements, resolved, without one);
+  `npm ci --ignore-scripts` into an npm cache (`npm install --ignore-scripts`
+  when there is no npm lockfile, noted as not pinned); Maven
+  `dependency:go-offline` into a local repository; and `gem fetch` of each gem
+  in `Gemfile.lock`.
+- The target's own code is never run. npm scripts are disabled, pip only takes
+  wheels (a package with no wheel would need its setup code run to build, so it
+  is recorded as missing), the Python dependency list is read from the files
+  rather than by building the project, and gems are read from the lockfile
+  rather than by evaluating the Gemfile. Gradle is `unsupported`, because
+  resolving it runs the project's build scripts.
+- Each ecosystem is recorded as `fetched`, `partial` (some packages missing,
+  named), `failed` (with the tool's error) or `unsupported`, with whether its
+  versions were pinned by a lockfile. Models read this with
+  `get_dependency_status`.
+
+The reproduction container mounts the version's cache read-only at `/deps`,
+and its environment carries the offline settings for every ecosystem that was
+fetched: `GOMODCACHE`, `GOPROXY=off`, `GOFLAGS=-mod=mod` and `GOSUMDB=off` for
+Go; `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` for pip; `npm_config_offline` and
+`npm_config_cache` for npm; `MAVEN_OPTS=-Dmaven.repo.local=/deps/maven` for
+Maven (run `mvn -o`); and `SECLAB_DEPS_GEMS` for Ruby (copy the gems into
+`vendor/cache` and run `bundle install --local`). The container shell gains two
+opt-in settings for this, `CONTAINER_READONLY_MOUNTS` and `CONTAINER_ENV_FILE`;
+unset, containers start exactly as before. The report lists every ecosystem
+that was not fully fetched as a limitation.
+
+The reproduction image now includes a headless JDK and Maven, because a JRE
+cannot build a Java target, and Ruby with Bundler, which adds about 8 MB. It
+does not include Rust: Debian's rustc is too old for most current crates and a
+current toolchain is several hundred megabytes, so Rust is recorded as
+`unsupported` and the report says Rust targets could not be built.
+
+### Registry mirrors
+
+Fetches use the public registries by default. A deployment that must route
+package downloads through its own mirror sets any of:
+
+| Variable | Used as |
+| --- | --- |
+| `SECLAB_DEPS_GOPROXY` | `GOPROXY` for `go mod download` |
+| `SECLAB_DEPS_PIP_INDEX_URL` | `pip download --index-url` |
+| `SECLAB_DEPS_NPM_REGISTRY` | `npm --registry` |
+| `SECLAB_DEPS_MAVEN_MIRROR` | a `settings.xml` mirror of `*` |
+| `SECLAB_DEPS_RUBYGEMS_SOURCE` | `gem fetch --source`, replacing the default |
+
+Their values are passed to the fetch container by name, so they never appear
+on a command line, and they are removed from any error text before it is
+recorded; the ledger only notes that a mirror was configured. Also optional:
+`SECLAB_DEPS_IMAGE` (the fetch image), `SECLAB_DEPS_NETWORK` (default
+`bridge`) and `SECLAB_DEPS_TIMEOUT` (seconds per ecosystem, default 1800).
 
 ## Reproduction safety
 

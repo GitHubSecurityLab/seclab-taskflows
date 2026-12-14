@@ -127,7 +127,8 @@ taskflow:
         `confirmed`, and for every rejected finding with a non-empty
         `documented_by_design`, to get its flow, locations, contest verdicts,
         reproduction attempts, per-version results and references. Call
-        `get_clusters` and `get_upstream_context` once for the repo. Do not
+        `get_clusters`, `get_upstream_context` and `get_dependency_status`
+        once for the repo. Do not
         write about a finding you have not read.
 
         For every code location you mention, call `cite_code` with the path

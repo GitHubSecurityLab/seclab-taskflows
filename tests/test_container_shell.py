@@ -629,3 +629,50 @@ class TestToolboxYaml:
         result = tools.get_toolbox("seclab_taskflows.toolboxes.container_shell_sast")
         assert result is not None
         assert isinstance(result, ToolboxDocument)
+
+
+
+class TestOptInMountsAndEnv:
+    """Extra read-only mounts and an env file are opt-in and change nothing when unset."""
+
+    def setup_method(self):
+        _reset_container()
+
+    def _run_cmd(self, mounts="", env_file=""):
+        with (
+            patch.object(cs_mod, "CONTAINER_IMAGE", "test-image:latest"),
+            patch.object(cs_mod, "CONTAINER_WORKSPACE", "/data/repo_under_test"),
+            patch.object(cs_mod, "CONTAINER_PERSIST", False),
+            patch.object(cs_mod, "CONTAINER_READONLY_MOUNTS", mounts),
+            patch.object(cs_mod, "CONTAINER_ENV_FILE", env_file),
+            patch("subprocess.run", return_value=_make_proc(returncode=0)) as mock_run,
+        ):
+            cs_mod._start_container()
+            return mock_run.call_args[0][0]
+
+    def test_unset_adds_nothing(self):
+        cmd = self._run_cmd()
+        assert "--env-file" not in cmd
+        assert [a for a in cmd if a.endswith(":ro")] == []
+
+    def test_mounts_are_read_only_and_env_file_is_passed(self):
+        cmd = self._run_cmd("/data/deps/audited_commit:/deps", "/data/deps/audited_commit/offline.env")
+        assert "/data/deps/audited_commit:/deps:ro" in cmd
+        assert cmd[cmd.index("--env-file") + 1] == "/data/deps/audited_commit/offline.env"
+
+    @pytest.mark.parametrize("mounts", ["relative:/deps", "/data:deps", "/data", "/a:/b:/c"])
+    def test_an_ambiguous_mount_is_refused(self, mounts):
+        with pytest.raises(RuntimeError, match="CONTAINER_READONLY_MOUNTS"):
+            self._run_cmd(mounts)
+
+    def test_mounts_and_env_change_the_persistent_name_only_when_set(self):
+        with (
+            patch.object(cs_mod, "CONTAINER_IMAGE", "test-image:latest"),
+            patch.object(cs_mod, "CONTAINER_PERSIST_KEY", ""),
+            patch.object(cs_mod, "CONTAINER_ENV_FILE", ""),
+        ):
+            with patch.object(cs_mod, "CONTAINER_READONLY_MOUNTS", ""):
+                plain = cs_mod._persistent_name()
+            with patch.object(cs_mod, "CONTAINER_READONLY_MOUNTS", "/data/deps:/deps"):
+                mounted = cs_mod._persistent_name()
+        assert plain != mounted

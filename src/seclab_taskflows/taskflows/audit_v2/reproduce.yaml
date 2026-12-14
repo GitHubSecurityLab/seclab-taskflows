@@ -58,6 +58,25 @@ taskflow:
       toolboxes:
         - seclab_taskflows.toolboxes.audit_v2_target_versions
 
+  # A shell step, not a model: fetch each version's dependencies, with
+  # network, into a cache the reproduction container mounts read-only. The
+  # reproduction container itself never gets network. Fetch failures are
+  # recorded per ecosystem in the ledger rather than stopping the stage.
+  - task:
+      must_complete: true
+      headless: true
+      name: fetch dependencies
+      description: Pre-fetch dependencies for offline reproduction, in code.
+      env:
+        AUDIT_V2_REPO: "{{ globals.repo }}"
+        AUDIT_V2_SOURCE_DIR: "{{ env('CONTAINER_WORKSPACE', required=False) or env('DATA_DIR') ~ '/repo_under_test' }}"
+        FINDING_LEDGER_DIR: "{{ env('DATA_DIR') }}"
+        REPO_SURVEY_DIR: "{{ env('DATA_DIR') }}"
+        AUDIT_V2_CAPTURE_DIR: "{{ env('DATA_DIR') }}"
+        LOCAL_GH_DIR: "{{ env('DATA_DIR') }}"
+      run: |
+        python -m seclab_taskflows.mcp_servers.audit_v2.dependency_cache "$AUDIT_V2_REPO"
+
   - task:
       id: confirmed
       must_complete: true
@@ -107,6 +126,8 @@ taskflow:
         CONTAINER_PERSIST: "false"
         AUDIT_V2_REPO: "{{ globals.repo }}"
         AUDIT_V2_TARGET: "audited_commit"
+        CONTAINER_READONLY_MOUNTS: "{{ env('DATA_DIR') }}/dependency_cache/audited_commit:/deps"
+        CONTAINER_ENV_FILE: "{{ env('DATA_DIR') }}/dependency_cache/audited_commit/offline.env"
       user_prompt: |
         {% include 'seclab_taskflows.prompts.audit_v2.engagement' %}
 
@@ -150,7 +171,11 @@ taskflow:
         tree every earlier stage read. Work there:
 
         1. Work out how to build or start this component. Read the README, the
-           build files, the packaging metadata and the test suite. The tests
+           build files, the packaging metadata and the test suite. Call
+           `get_dependency_status` for the repo {{ result.repo }} to see which
+           dependencies were pre-fetched into /deps; the container has no
+           network, so build from those. If an ecosystem is `failed` or
+           `unsupported`, say so in `notes` when it is what stops you. The tests
            are usually the fastest route to a working invocation of the code
            the finding points at.
         2. Get it running.
@@ -238,6 +263,8 @@ taskflow:
         CONTAINER_WORKSPACE: "{{ env('DATA_DIR') }}/repo_latest_release"
         AUDIT_V2_REPO: "{{ globals.repo }}"
         AUDIT_V2_TARGET: "latest_release"
+        CONTAINER_READONLY_MOUNTS: "{{ env('DATA_DIR') }}/dependency_cache/latest_release:/deps"
+        CONTAINER_ENV_FILE: "{{ env('DATA_DIR') }}/dependency_cache/latest_release/offline.env"
       user_prompt: |
         {% include 'seclab_taskflows.prompts.audit_v2.engagement' %}
 

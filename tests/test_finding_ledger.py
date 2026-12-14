@@ -1612,6 +1612,7 @@ class TestServerWiring:
             "merge_duplicate_finding",
             "store_reproduction_attempt",
             "get_capture",
+            "get_dependency_status",
             "cite_code",
             "get_citations",
             "submit_report",

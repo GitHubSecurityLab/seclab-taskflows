@@ -21,6 +21,10 @@ toolbox YAML's ``server_params.env`` block):
   A persistent container started under a key is also labelled
   ``seclab-taskflows.persist-key=<key>``, so whoever chose the key can find and
   remove exactly those containers.
+- ``CONTAINER_READONLY_MOUNTS``: optional extra read-only bind mounts, as
+  comma-separated ``host_path:container_path`` pairs with absolute paths.
+- ``CONTAINER_ENV_FILE``: optional host path of a ``KEY=VALUE`` file whose
+  variables are set in the container (``docker run --env-file``).
 - ``CONTAINER_NETWORK`` — Docker network for the container. Defaults to
   ``none`` so the container is egress-locked. Set it to ``bridge``, ``host``, or
   a user-defined network to enable networking.
@@ -92,6 +96,9 @@ CONTAINER_WORKSPACE_MOUNT_MODE = (
 CONTAINER_TIMEOUT = int(os.environ.get("CONTAINER_TIMEOUT", "30"))
 CONTAINER_PERSIST = os.environ.get("CONTAINER_PERSIST", "").lower() in ("1", "true", "yes")
 CONTAINER_PERSIST_KEY = os.environ.get("CONTAINER_PERSIST_KEY", "")
+# Both opt-in: unset, the container is started exactly as before.
+CONTAINER_READONLY_MOUNTS = os.environ.get("CONTAINER_READONLY_MOUNTS", "").strip()
+CONTAINER_ENV_FILE = os.environ.get("CONTAINER_ENV_FILE", "").strip()
 # Docker network mode for the container. Defaults to "none" so containers are
 # egress-locked (no network access) unless a caller explicitly opts in by
 # setting CONTAINER_NETWORK to a network name such as "bridge", "host", or a
@@ -142,6 +149,13 @@ def _persistent_name() -> str:
         key_material += f":ws={CONTAINER_WORKSPACE_MOUNT_MODE}"
     if CONTAINER_PERSIST_KEY:
         key_material += f":{CONTAINER_PERSIST_KEY}"
+    # Like the mount mode, these only enter the name when set, so existing
+    # persistent containers keep their names; a container started with other
+    # mounts or environment is never reused.
+    if CONTAINER_READONLY_MOUNTS:
+        key_material += f":ro={CONTAINER_READONLY_MOUNTS}"
+    if CONTAINER_ENV_FILE:
+        key_material += f":env={CONTAINER_ENV_FILE}"
     digest = hashlib.sha256(key_material.encode()).hexdigest()[:12]
     return f"seclab-persist-{digest}"
 
@@ -184,6 +198,26 @@ def _remove_container(name: str) -> None:
         logging.exception("docker rm timed out for %s after %ds", name, _DOCKER_TIMEOUT)
 
 
+def _readonly_mounts() -> list[tuple[str, str]]:
+    """Parse CONTAINER_READONLY_MOUNTS, refusing anything ambiguous."""
+    mounts = []
+    for entry in filter(None, (e.strip() for e in CONTAINER_READONLY_MOUNTS.split(","))):
+        host_path, sep, container_path = entry.partition(":")
+        if (
+            not sep
+            or ":" in container_path
+            or not host_path.startswith("/")
+            or not container_path.startswith("/")
+        ):
+            msg = (
+                f"CONTAINER_READONLY_MOUNTS entry {entry!r} must be "
+                f"host_path:container_path with absolute paths and no other colon"
+            )
+            raise RuntimeError(msg)
+        mounts.append((host_path, container_path))
+    return mounts
+
+
 def _start_container() -> str:
     """Start the Docker container and return its name."""
     if not CONTAINER_IMAGE:
@@ -192,6 +226,7 @@ def _start_container() -> str:
     if CONTAINER_WORKSPACE and ":" in CONTAINER_WORKSPACE:
         msg = f"CONTAINER_WORKSPACE must not contain a colon: {CONTAINER_WORKSPACE!r}"
         raise RuntimeError(msg)
+    readonly_mounts = _readonly_mounts()
 
     if CONTAINER_PERSIST:
         name = _persistent_name()
@@ -212,6 +247,10 @@ def _start_container() -> str:
         cmd += ["--label", f"{PERSIST_KEY_LABEL}={CONTAINER_PERSIST_KEY}"]
     if CONTAINER_WORKSPACE:
         cmd += ["-v", f"{CONTAINER_WORKSPACE}:/workspace:{CONTAINER_WORKSPACE_MOUNT_MODE}"]
+    for host_path, container_path in readonly_mounts:
+        cmd += ["-v", f"{host_path}:{container_path}:ro"]
+    if CONTAINER_ENV_FILE:
+        cmd += ["--env-file", CONTAINER_ENV_FILE]
     cmd += [CONTAINER_IMAGE, "tail", "-f", "/dev/null"]
     logging.debug(f"Starting container: {' '.join(cmd)}")
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=_DOCKER_TIMEOUT)

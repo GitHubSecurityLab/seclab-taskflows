@@ -28,6 +28,10 @@ server_params:
     # Where captures are written, and what they are about. The repo and the
     # version come from the reproduce task, never from the model. The capture
     # store sits in the data directory, outside the workspace mount.
+    # The pre-fetched dependency cache, mounted read-only, and its offline
+    # settings. Both are set per version by the reproduce task.
+    CONTAINER_READONLY_MOUNTS: "{{ env('CONTAINER_READONLY_MOUNTS', required=False) }}"
+    CONTAINER_ENV_FILE: "{{ env('CONTAINER_ENV_FILE', required=False) }}"
     AUDIT_V2_CAPTURE_DIR: "{{ env('DATA_DIR') }}"
     AUDIT_V2_REPO: "{{ env('AUDIT_V2_REPO', required=False) }}"
     AUDIT_V2_TARGET: "{{ env('AUDIT_V2_TARGET', required=False) }}"
@@ -46,6 +50,8 @@ server_prompt: |
   - go
   - java (headless JRE)
   - gcc, g++, make (build-essential)
+  - java and javac (headless JDK), mvn
+  - ruby, gem, bundle
   - gdb, valgrind, strace        — for memory-safety and crash triage
   - curl, wget, jq, nc, socat    — for driving network-facing targets
   - ps, lsof, tree, rg, less     — for inspecting what the target is doing
@@ -53,6 +59,16 @@ server_prompt: |
   The repository under test is mounted read-write at /workspace. If /workspace
   is empty, say so in your reproduction notes and record the attempt as
   inconclusive; do not invent a target.
+
+  Dependencies were fetched before this container started and are mounted
+  read-only at /deps, with offline settings already in the environment:
+  GOMODCACHE and GOPROXY=off for Go, PIP_NO_INDEX and PIP_FIND_LINKS for pip,
+  npm_config_offline and npm_config_cache for npm, MAVEN_OPTS for Maven (pass
+  `-o`), and the gem files in $SECLAB_DEPS_GEMS for Ruby (copy them into
+  vendor/cache and run `bundle install --local`). If a tool insists on writing
+  to its cache, copy that part of /deps somewhere writable and point the
+  variable at the copy. `get_dependency_status` says what was fetched for
+  each ecosystem; there is no Rust toolchain.
 
   Networking is disabled by default (`CONTAINER_NETWORK=none`). Loopback still
   works, so a server you start inside the container is reachable from the same

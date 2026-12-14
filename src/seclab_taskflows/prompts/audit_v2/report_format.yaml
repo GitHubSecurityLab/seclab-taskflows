@@ -91,7 +91,10 @@ prompt: |
   ## Method and limitations
   How the audit worked, and the limitations that apply to this run:
   components not covered, reproductions that could not be attempted, an
-  upstream context whose `status` is not `complete` (with its `reason`), and
+  upstream context whose `status` is not `complete` (with its `reason`), every
+  ecosystem whose dependency fetch (`get_dependency_status`) is not `fetched`,
+  with its version, status and reason, since reproduction ran offline with
+  only what was fetched, and
   that a rejected finding is a model judgement rather than a proof of safety.
 
   Write "None." under a section with nothing in it rather than leaving it out.

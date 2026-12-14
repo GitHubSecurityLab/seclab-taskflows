@@ -453,3 +453,35 @@ class AuditReport(Base):
     source: Mapped[str] = mapped_column(Text)
     rendered: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+# How the offline dependency cache for one ecosystem came out.
+DEPS_FETCHED = "fetched"
+DEPS_PARTIAL = "partial"
+DEPS_FAILED = "failed"
+DEPS_UNSUPPORTED = "unsupported"
+DEPENDENCY_STATUSES = (DEPS_FETCHED, DEPS_PARTIAL, DEPS_FAILED, DEPS_UNSUPPORTED)
+
+
+class DependencyFetch(Base):
+    """One ecosystem's dependency pre-fetch for one version of the target.
+
+    Written by the code that ran the fetch, never by a model, so the report
+    can say exactly which dependencies reproduction had and which it lacked.
+    """
+
+    __tablename__ = "dependency_fetch"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    repo: Mapped[str] = mapped_column(index=True)
+    target: Mapped[str]
+    ecosystem: Mapped[str]
+    status: Mapped[str]
+    # Whether versions came from a lockfile rather than being resolved at fetch time.
+    pinned: Mapped[bool] = mapped_column(default=False)
+    # JSON list of the manifest and lockfile paths the fetch read.
+    manifests: Mapped[str] = mapped_column(Text, default="[]")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    # "default" or "configured"; the configured URL itself is never stored.
+    registry: Mapped[str] = mapped_column(default="default")
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

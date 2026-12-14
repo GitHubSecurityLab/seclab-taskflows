@@ -34,6 +34,7 @@ from .finding_ledger_models import (
     CONTEST_ROLES,
     DEFAULT_REACHABILITY,
     DEMONSTRATED_EFFECTS,
+    DEPENDENCY_STATUSES,
     EFFECT_REACHABILITY_ONLY,
     FINDING_STATES,
     LATEST_RELEASE_STATUSES,
@@ -69,6 +70,7 @@ from .finding_ledger_models import (
     ClusterMember,
     CodeCitation,
     ContestVerdict,
+    DependencyFetch,
     Finding,
     FindingCluster,
     ReproductionAttempt,
@@ -791,6 +793,7 @@ class FindingLedgerBackend:
                 ClusterMember.__table__,
                 CodeCitation.__table__,
                 AuditReport.__table__,
+                DependencyFetch.__table__,
             ],
             # Columns added after the first release of the ledger. Attempts
             # recorded before per-version reproduction all ran against the
@@ -1537,6 +1540,56 @@ class FindingLedgerBackend:
         return check_report(report["rendered"], context)
 
     @normalizes_repo
+    def record_dependency_fetches(self, repo, target, results):
+        """Replace one version's dependency fetch results. Not exposed as a tool.
+
+        Each result is ``{ecosystem, status, pinned, manifests, reason,
+        registry}``, as recorded by the code that ran the fetch.
+        """
+        target = _require(target, REPRODUCTION_TARGETS, "target")
+        with Session(self.engine) as session:
+            session.query(DependencyFetch).filter_by(repo=repo, target=target).delete()
+            for result in results:
+                session.add(
+                    DependencyFetch(
+                        repo=repo,
+                        target=target,
+                        ecosystem=result["ecosystem"],
+                        status=_require(result["status"], DEPENDENCY_STATUSES, "status"),
+                        pinned=bool(result.get("pinned")),
+                        manifests=json.dumps(list(result.get("manifests") or [])),
+                        reason=result.get("reason") or "",
+                        registry=result.get("registry") or "default",
+                    )
+                )
+            session.commit()
+        return self.get_dependency_status(repo)
+
+    @normalizes_repo
+    def get_dependency_status(self, repo):
+        """Dependency fetch results by version, for reproduction and the report."""
+        with Session(self.engine) as session:
+            rows = (
+                session.query(DependencyFetch)
+                .filter_by(repo=repo)
+                .order_by(DependencyFetch.target, DependencyFetch.ecosystem)
+                .all()
+            )
+            status: dict[str, list] = {}
+            for row in rows:
+                status.setdefault(row.target, []).append(
+                    {
+                        "ecosystem": row.ecosystem,
+                        "status": row.status,
+                        "pinned": bool(row.pinned),
+                        "manifests": _json_list(row.manifests),
+                        "reason": row.reason,
+                        "registry": row.registry,
+                    }
+                )
+            return status
+
+    @normalizes_repo
     def record_target_versions(
         self,
         repo,
@@ -1686,6 +1739,7 @@ class FindingLedgerBackend:
             session.query(FindingCluster).filter_by(repo=repo).delete()
             session.query(CodeCitation).filter_by(repo=repo).delete()
             session.query(AuditReport).filter_by(repo=repo).delete()
+            session.query(DependencyFetch).filter_by(repo=repo).delete()
             # The versions and upstream context belong to the run being
             # cleared: the next run fetches the source again and resolves its
             # own.
@@ -2179,6 +2233,19 @@ def get_clusters(
 ):
     """Get the repo's root-cause clusters, with each member's role, state and whether it is reproduced on its own."""
     return json.dumps(backend.get_clusters(process_repo(owner, repo)))
+
+
+@mcp.tool()
+def get_dependency_status(
+    owner: str = Field(description="The owner of the GitHub repository"),
+    repo: str = Field(description="The name of the GitHub repository"),
+):
+    """Get which dependencies were pre-fetched for offline reproduction, per version and ecosystem.
+
+    Each entry says fetched, partial, failed or unsupported, with the reason.
+    Recorded by code before reproduction; read-only here.
+    """
+    return json.dumps(backend.get_dependency_status(process_repo(owner, repo)))
 
 
 @mcp.tool()
